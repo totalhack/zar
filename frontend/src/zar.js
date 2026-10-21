@@ -479,11 +479,12 @@ function initPoolDataLayerObserver(apiUrl) {
   };
 
   // Do an initial drain (and persist) in case data was added before observer setup.
+  var hasQueuedContext = window.zarPoolDataLayer.length > 0;
   var context = buildPoolContext({
     contextCallback: null,
     poolId: window.zarPoolData.pool_id
   });
-  if (context && Object.keys(context).length > 0) {
+  if (hasQueuedContext && context && Object.keys(context).length > 0) {
     updateTrackingNumberContext({
       apiUrl,
       poolId: window.zarPoolData.pool_id,
@@ -797,6 +798,7 @@ export const __test__ = {
   revertOverlayNumbers,
   drainPoolDataLayer,
   getPoolId,
+  initPoolDataLayerObserver,
   renewTrackingPool,
   resetPoolStateForTests: function () {
     getNumberFailureCount = 0;

@@ -37,6 +37,7 @@ const {
   revertOverlayNumbers,
   drainPoolDataLayer,
   getPoolId,
+  initPoolDataLayerObserver,
   renewTrackingPool,
   resetPoolStateForTests
 } = __test__;
@@ -104,6 +105,46 @@ describe("drainPoolDataLayer", () => {
     const merged = drainPoolDataLayer();
     expect(merged).toEqual({ a: 3, b: 2 });
     expect(window.zarPoolDataLayer.length).toBe(0);
+  });
+});
+
+describe("initPoolDataLayerObserver", () => {
+  beforeEach(() => {
+    window.zarPoolData = {
+      status: "success",
+      pool_id: 119,
+      number: "5551234567"
+    };
+    sessionStorageState["__zar_pool_last_ctx:119"] = {
+      url: "https://example.com/?pl=1"
+    };
+  });
+
+  it("does not resend persisted context when nothing new is queued", () => {
+    initPoolDataLayerObserver("https://api.example");
+
+    expect(httpPostMock).not.toHaveBeenCalled();
+  });
+
+  it("drains and sends context queued before observer setup", () => {
+    window.zarPoolDataLayer.push({ location: { "Best Zip": "85013" } });
+
+    initPoolDataLayerObserver("https://api.example");
+
+    expect(window.zarPoolDataLayer).toHaveLength(0);
+    expect(httpPostMock).toHaveBeenCalledOnce();
+    expect(httpPostMock).toHaveBeenCalledWith({
+      url: "https://api.example/update_number",
+      data: {
+        pool_id: 119,
+        number: "5551234567",
+        context: {
+          url: "https://example.com/?pl=1",
+          location: { "Best Zip": "85013" }
+        },
+        properties: { zar: { vid: null } }
+      }
+    });
   });
 });
 
