@@ -2,7 +2,16 @@ FROM tiangolo/uvicorn-gunicorn-fastapi:python3.11-slim-2023-06-05
 
 WORKDIR /app/
 
-RUN apt-get update && apt-get -y install gcc && apt-get -y install curl
+RUN sed -i 's|http://deb.debian.org|https://archive.debian.org|g' /etc/apt/sources.list \
+    && apt-get update \
+    && apt-get -y install --no-install-recommends gcc curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN sed -i \
+    -e 's|^mozilla/emSign_ECC_Root_CA_-_G3.crt|!&|' \
+    -e 's|^mozilla/Comodo_AAA_Services_root.crt|!&|' \
+    /etc/ca-certificates.conf \
+    && update-ca-certificates --fresh
 
 # Install Poetry
 RUN curl -sSL https://install.python-poetry.org/ | POETRY_HOME=/opt/poetry python3 && \
