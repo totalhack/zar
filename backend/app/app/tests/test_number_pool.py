@@ -5,6 +5,7 @@ from tlbx import st, pp
 
 from app.number_pool import (
     NUMBER_POOL_CACHE_EXPIRATION,
+    NUMBER_POOL_MAX_CONTEXT_VISITS,
     NumberPoolAPI,
     NumberMaxRenewalExceeded,
     NumberPoolEmpty,
@@ -157,6 +158,56 @@ def test_pool_renew_with_session_id():
     ctx["sid"] = "5678"
     new_num = pool_api.lease_number(DEFAULT_POOL_ID, ctx, target_number=num, renew=True)
     assert new_num != num
+
+
+@pytest.mark.parametrize("operation", ["renew", "update"])
+def test_pool_visit_context_retains_most_recently_updated(operation):
+    pool_api._reset_pool(DEFAULT_POOL_ID, preserve=False)
+    sid = "synthetic-visit-session"
+    visit_ids = [
+        f"synthetic-visit-{index}" for index in range(NUMBER_POOL_MAX_CONTEXT_VISITS)
+    ]
+    number = pool_api.lease_number(
+        DEFAULT_POOL_ID,
+        dict(
+            sid=sid,
+            visits={visit_id: dict(marker="original") for visit_id in visit_ids},
+            latest_context=dict(marker="preserved"),
+        ),
+    )
+    assert number
+
+    expected_ids = list(visit_ids)
+    updates = [
+        (visit_ids[0], "refreshed"),
+        ("synthetic-new-visit", "new"),
+        (visit_ids[1], "returned"),
+        (visit_ids[0], "refreshed"),
+    ]
+    for visit_id, marker in updates:
+        request_context = dict(sid=sid, visits={visit_id: dict(marker=marker)})
+        if operation == "renew":
+            assert (
+                pool_api.lease_number(
+                    DEFAULT_POOL_ID, request_context, target_number=number, renew=True
+                )
+                == number
+            )
+        else:
+            pool_api.update_number(DEFAULT_POOL_ID, number, request_context, merge=True)
+
+        expected_ids = [
+            stored_id for stored_id in expected_ids if stored_id != visit_id
+        ]
+        expected_ids.append(visit_id)
+        expected_ids = expected_ids[-NUMBER_POOL_MAX_CONTEXT_VISITS:]
+        stored_context = pool_api.get_pool_number_context(number)["request_context"]
+        visits = stored_context["visits"]
+        assert len(visits) == NUMBER_POOL_MAX_CONTEXT_VISITS
+        assert list(visits) == expected_ids
+        assert visits[visit_id] == dict(marker=marker)
+        assert visits[visit_ids[0]] == dict(marker="refreshed")
+        assert stored_context["latest_context"] == dict(marker="preserved")
 
 
 def test_pool_session_number_map():

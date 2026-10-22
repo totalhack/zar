@@ -33,6 +33,7 @@ NUMBER_POOL_CACHE_EXPIRATION_PROPERTY = "cache_expiration"
 POOL_PROPERTIES_CACHE_EXPIRATION = 2 * MINUTES
 # Numbers can get renewed for this amount of time max
 NUMBER_POOL_MAX_RENEWAL_AGE = 7 * DAYS
+NUMBER_POOL_MAX_CONTEXT_VISITS = 10
 # How long we keep call_from -> call_to route contexts cached
 NUMBER_POOL_ROUTE_CACHE_EXPIRATION = 30 * DAYS
 NUMBER_POOL_USER_CONTEXT_EXPIRATION = 14 * DAYS
@@ -487,6 +488,7 @@ class NumberPoolAPI:
                             # such that the new request_context values take precedence. We should
                             # probably change this to a more proper dict merge!
                             visits = ctx["request_context"].get("visits", None) or {}
+                            updated_visits = list(request_context.get("visits") or {})
                             visits.update(request_context.get("visits", None) or {})
                             request_context["visits"] = visits
 
@@ -499,6 +501,9 @@ class NumberPoolAPI:
                             request_context["latest_context"] = latest_context
 
                             ctx["request_context"].update(request_context)
+                            self._limit_context_visits(
+                                ctx["request_context"], updated_visits
+                            )
                         try:
                             res = self._renew_number(
                                 pool_id, target_number, context=ctx, from_sid=from_sid
@@ -535,6 +540,15 @@ class NumberPoolAPI:
 
         return number
 
+    def _limit_context_visits(self, request_context, updated_visits):
+        visits = dict(request_context.get("visits") or {})
+        for visit_id in updated_visits:
+            if visit_id in visits:
+                visits[visit_id] = visits.pop(visit_id)
+        request_context["visits"] = dict(
+            list(visits.items())[-NUMBER_POOL_MAX_CONTEXT_VISITS:]
+        )
+
     def update_number(self, pool_id, number, request_context, merge=False):
         start = time.time()
         request_sid = self._get_session_id(pool_id, request_context)
@@ -559,6 +573,7 @@ class NumberPoolAPI:
                     warn(msg)
                     return ctx
 
+                updated_visits = list(request_context.get("visits") or {})
                 if merge:
                     ctx["request_context"] = dictmerge(
                         curr_request_ctx, request_context, overwrite=True
@@ -566,6 +581,7 @@ class NumberPoolAPI:
                 else:
                     ctx["request_context"] = request_context
 
+                self._limit_context_visits(ctx["request_context"], updated_visits)
                 self.set_number_context(number, ctx)
         except LockError as e:
             raise NumberPoolUnavailable(f"Could not acquire pool {pool_id} lock")
@@ -766,9 +782,12 @@ class NumberPoolAPI:
             warn(msg)
             raise NumberSessionKeyMismatch(msg)
 
+        updated_visits = list(context["request_context"].get("visits") or {})
         if context != curr_context:
             # 2nd arg overwrites 1st on conflict
             context = dictmerge(curr_context, context, overwrite=True)
+
+        self._limit_context_visits(context["request_context"], updated_visits)
 
         context["renewed_at"] = time.time()
         if (context["renewed_at"] - context["leased_at"]) > NUMBER_POOL_MAX_RENEWAL_AGE:
