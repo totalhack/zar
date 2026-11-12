@@ -3,6 +3,7 @@ TODO Check for bots before deps.get_conn
 """
 
 from functools import wraps
+import inspect
 import time
 from typing import Dict, Any, Optional
 
@@ -34,7 +35,9 @@ from app.core.config import settings
 from app.db.session import database
 from app.geo import (
     CRITERIA_AREA_CODES,
+    async_geoip_area_codes_from_ip,
     geoip_area_codes_from_ip,
+    geoip_db_area_codes_from_ip,
     zip_to_area_code_distance,
 )
 from app.number_pool import (
@@ -70,10 +73,20 @@ POOL_COOKIE_MAX_AGE = 7 * DAYS
 POOL_COOKIE_NAME = "_zar_pool"
 DEFAULT_GEO_MODE = "1"
 GEOIP_URL_PARAM = "gip"
+GEOIP_MODE_DISABLED = "0"
+GEOIP_MODE_WEBSERVICE = "1"
+GEOIP_MODE_DB = "2"
+GEOIP_SOURCE_BY_MODE = {
+    GEOIP_MODE_WEBSERVICE: "geoip",
+    GEOIP_MODE_DB: "geoip_db",
+}
+GEOIP_TARGETING_SOURCES = set(GEOIP_SOURCE_BY_MODE.values())
 GEO_MODE_URL_PARAM = "gm"
 SID_POOL_TARGETING_KEY = "pool_targeting"
 FLAG_DISTINCT_CALLERS_LIMIT = 3
 FLAG_CONTEXT_AGE_LIMIT = 1 * DAYS
+
+_DEFAULT_GEOIP_AREA_CODES_FROM_IP = geoip_area_codes_from_ip
 
 router = APIRouter()
 
@@ -109,15 +122,7 @@ def get_pool_context(vid, sid, sid_original_referer, context, headers):
     return res
 
 
-def get_targeting_from_context(context, allow_geoip=True):
-    """
-    Among other things, context should have a "url" attribute within its
-    latest_context. Example:
-
-        {
-          'latest_context': {'url': 'http://localhost:8080/one?pl=1&loc_interest_ms=&loc_physical_ms=9002212'},
-        }
-    """
+def _extract_url_targeting_inputs(context):
     loc_physical_param = settings.LOC_PHYSICAL_URL_PARAM or "loc_physical_ms"
     loc_interest_param = settings.LOC_INTEREST_URL_PARAM or "loc_interest_ms"
 
@@ -130,8 +135,8 @@ def get_targeting_from_context(context, allow_geoip=True):
     qs = parse_qs(parsed.query)
     loc_physical = qs.get(loc_physical_param, None)
     loc_interest = qs.get(loc_interest_param, None)
-    geoip_mode = qs.get(GEOIP_URL_PARAM, None)
-    geoip_enabled = bool(geoip_mode and geoip_mode[0] == "1")
+    geoip_modes = qs.get(GEOIP_URL_PARAM, None)
+    geoip_mode = geoip_modes[0] if geoip_modes else None
 
     source_prefix = ""
     if settings.SESSION_SOURCE_PARAM and settings.BING_SOURCE_IDS:
@@ -141,24 +146,26 @@ def get_targeting_from_context(context, allow_geoip=True):
             if session_source in settings.BING_SOURCE_IDS:
                 source_prefix = "bing-"
 
-    if not loc_physical and not loc_interest:
-        if not geoip_enabled:
-            return None
-        if not allow_geoip:
-            return None
-        if settings.SESSION_SOURCE_PARAM and not qs.get(
-            settings.SESSION_SOURCE_PARAM, None
-        ):
-            # When a session source param is specified, we require it for geoip lookups to happen.
-            # This is a more conservative approach that avoids calling the service for irrelevant
-            # traffic. The user's area code number will get cached on the front end so if they
-            # revisit with no param they will still potentially get their number back.
-            return None
-        area_codes = get_geoip_area_codes_from_context(context)
-        if not area_codes:
-            return None
-        return dict(area_codes=area_codes, source="geoip")
+    return url, qs, loc_physical, loc_interest, geoip_mode, source_prefix
 
+
+def _validate_geoip_mode(url, qs, geoip_mode, allow_geoip):
+    if geoip_mode not in GEOIP_SOURCE_BY_MODE:
+        return None
+    if not allow_geoip:
+        return None
+    if settings.SESSION_SOURCE_PARAM and not qs.get(
+        settings.SESSION_SOURCE_PARAM, None
+    ):
+        # When a session source param is specified, we require it for geoip lookups to happen.
+        # This is a more conservative approach that avoids calling the service for irrelevant
+        # traffic. The user's area code number will get cached on the front end so if they
+        # revisit with no param they will still potentially get their number back.
+        return None
+    return geoip_mode
+
+
+def _resolve_criteria_targeting(url, qs, loc_physical, loc_interest, source_prefix):
     if not settings.CRITERIA_AREA_CODES_PATH:
         rb_error("get_area_code_from_context: criteria area codes not loaded")
         return None
@@ -232,6 +239,56 @@ def get_targeting_from_context(context, allow_geoip=True):
     return None
 
 
+def get_targeting_from_context(context, allow_geoip=True):
+    """
+    Among other things, context should have a "url" attribute within its
+    latest_context. Example:
+
+        {
+          'latest_context': {'url': 'http://localhost:8080/one?pl=1&loc_interest_ms=&loc_physical_ms=9002212'},
+        }
+    """
+    inputs = _extract_url_targeting_inputs(context)
+    if not inputs:
+        return None
+
+    url, qs, loc_physical, loc_interest, geoip_mode_val, source_prefix = inputs
+    if not loc_physical and not loc_interest:
+        geoip_mode = _validate_geoip_mode(url, qs, geoip_mode_val, allow_geoip)
+        if not geoip_mode:
+            return None
+        area_codes = get_geoip_area_codes_from_context(context, geoip_mode=geoip_mode)
+        if not area_codes:
+            return None
+        return dict(area_codes=area_codes, source=GEOIP_SOURCE_BY_MODE[geoip_mode])
+
+    return _resolve_criteria_targeting(
+        url, qs, loc_physical, loc_interest, source_prefix
+    )
+
+
+async def async_get_targeting_from_context(context, allow_geoip=True):
+    inputs = _extract_url_targeting_inputs(context)
+    if not inputs:
+        return None
+
+    url, qs, loc_physical, loc_interest, geoip_mode_val, source_prefix = inputs
+    if not loc_physical and not loc_interest:
+        geoip_mode = _validate_geoip_mode(url, qs, geoip_mode_val, allow_geoip)
+        if not geoip_mode:
+            return None
+        area_codes = await async_get_geoip_area_codes_from_context(
+            context, geoip_mode=geoip_mode
+        )
+        if not area_codes:
+            return None
+        return dict(area_codes=area_codes, source=GEOIP_SOURCE_BY_MODE[geoip_mode])
+
+    return _resolve_criteria_targeting(
+        url, qs, loc_physical, loc_interest, source_prefix
+    )
+
+
 def get_area_codes_from_context(context):
     targeting = get_targeting_from_context(context)
     if not targeting:
@@ -239,16 +296,50 @@ def get_area_codes_from_context(context):
     return targeting.get("area_codes", None)
 
 
-def get_geoip_area_codes_from_context(context):
-    area_codes = geoip_area_codes_from_ip(context.get("ip", None))
-    if not area_codes:
+def _apply_geoip_targeting_source(context, area_codes, source):
+    if not area_codes or not source:
         return None
 
     latest_context = context.get("latest_context", None)
     if isinstance(latest_context, dict):
-        latest_context["area_code_source"] = "geoip"
+        latest_context["area_code_source"] = source
 
     return area_codes
+
+
+def get_geoip_area_codes_from_context(context, geoip_mode=GEOIP_MODE_WEBSERVICE):
+    source = GEOIP_SOURCE_BY_MODE.get(geoip_mode)
+    ip = context.get("ip", None)
+    if geoip_mode == GEOIP_MODE_WEBSERVICE:
+        area_codes = geoip_area_codes_from_ip(ip)
+    elif geoip_mode == GEOIP_MODE_DB:
+        area_codes = geoip_db_area_codes_from_ip(ip)
+    else:
+        return None
+
+    return _apply_geoip_targeting_source(context, area_codes, source)
+
+
+async def async_get_geoip_area_codes_from_context(
+    context, geoip_mode=GEOIP_MODE_WEBSERVICE
+):
+    source = GEOIP_SOURCE_BY_MODE.get(geoip_mode)
+    ip = context.get("ip", None)
+    if geoip_mode == GEOIP_MODE_WEBSERVICE:
+        if geoip_area_codes_from_ip is _DEFAULT_GEOIP_AREA_CODES_FROM_IP:
+            area_codes = await async_geoip_area_codes_from_ip(ip)
+        else:
+            area_codes = geoip_area_codes_from_ip(ip)
+            if inspect.isawaitable(area_codes):
+                area_codes = await area_codes
+    elif geoip_mode == GEOIP_MODE_DB:
+        area_codes = geoip_db_area_codes_from_ip(ip)
+        if inspect.isawaitable(area_codes):
+            area_codes = await area_codes
+    else:
+        return None
+
+    return _apply_geoip_targeting_source(context, area_codes, source)
 
 
 def get_sid_pool_targeting(pool_api, pool_id, sid):
@@ -310,23 +401,9 @@ def get_area_code_from_number(number):
     return digits[:3]
 
 
-def get_target_area_codes(pool_api, pool_id, context, number=None):
-    context_targeting = get_targeting_from_context(context, allow_geoip=False)
-    sid_targeting = None
-    geoip_targeting = None
-
-    if not context_targeting:
-        sid_targeting = get_sid_pool_targeting(pool_api, pool_id, context.get("sid"))
-        if sid_targeting:
-            latest_context = context.get("latest_context", None)
-            if isinstance(latest_context, dict):
-                latest_context["area_code_source"] = "sid_cache"
-
-    if not context_targeting and not sid_targeting:
-        geoip_targeting = get_targeting_from_context(context, allow_geoip=True)
-        if geoip_targeting and geoip_targeting.get("source") != "geoip":
-            geoip_targeting = None
-
+def _finalize_target_area_codes(
+    context_targeting, sid_targeting, geoip_targeting, number
+):
     base_targeting = context_targeting or sid_targeting or geoip_targeting or {}
     target_area_codes = list(base_targeting.get("area_codes", []) or [])
     requested_number_area_code = get_area_code_from_number(number)
@@ -342,24 +419,69 @@ def get_target_area_codes(pool_api, pool_id, context, number=None):
     return (target_area_codes or None), sid_targeting_to_cache
 
 
-def get_pool_number(pool_api, pool_id, context, number=None, request=None):
-    if not pool_api:
-        res = dict(
-            status=NumberPoolResponseStatus.ERROR,
-            pool_id=None,
-            number=None,
-            msg=NumberPoolResponseMessages.POOL_UNAVAILABLE,
-        )
-        warn(res)
-        return res
+def _get_pre_geoip_targeting(pool_api, pool_id, context):
+    context_targeting = get_targeting_from_context(context, allow_geoip=False)
+    sid_targeting = None
 
-    target_area_codes = None
-    sid_targeting_to_cache = None
-    if pool_api.is_area_code_pool(pool_id):
-        target_area_codes, sid_targeting_to_cache = get_target_area_codes(
-            pool_api, pool_id, context, number=number
-        )
+    if not context_targeting:
+        sid_targeting = get_sid_pool_targeting(pool_api, pool_id, context.get("sid"))
+        if sid_targeting:
+            latest_context = context.get("latest_context", None)
+            if isinstance(latest_context, dict):
+                latest_context["area_code_source"] = "sid_cache"
 
+    return context_targeting, sid_targeting
+
+
+def get_target_area_codes(pool_api, pool_id, context, number=None):
+    context_targeting, sid_targeting = _get_pre_geoip_targeting(
+        pool_api, pool_id, context
+    )
+    geoip_targeting = None
+
+    if not context_targeting and not sid_targeting:
+        geoip_targeting = get_targeting_from_context(context, allow_geoip=True)
+        if (
+            geoip_targeting
+            and geoip_targeting.get("source") not in GEOIP_TARGETING_SOURCES
+        ):
+            geoip_targeting = None
+
+    return _finalize_target_area_codes(
+        context_targeting, sid_targeting, geoip_targeting, number
+    )
+
+
+async def async_get_target_area_codes(pool_api, pool_id, context, number=None):
+    context_targeting, sid_targeting = _get_pre_geoip_targeting(
+        pool_api, pool_id, context
+    )
+    geoip_targeting = None
+
+    if not context_targeting and not sid_targeting:
+        geoip_targeting = await async_get_targeting_from_context(
+            context, allow_geoip=True
+        )
+        if (
+            geoip_targeting
+            and geoip_targeting.get("source") not in GEOIP_TARGETING_SOURCES
+        ):
+            geoip_targeting = None
+
+    return _finalize_target_area_codes(
+        context_targeting, sid_targeting, geoip_targeting, number
+    )
+
+
+def _lease_pool_number_with_targets(
+    pool_api,
+    pool_id,
+    context,
+    target_area_codes,
+    sid_targeting_to_cache,
+    number=None,
+    request=None,
+):
     try:
         number_res = pool_api.lease_number(
             pool_id,
@@ -410,6 +532,64 @@ def get_pool_number(pool_api, pool_id, context, number=None, request=None):
     return res
 
 
+def get_pool_number(pool_api, pool_id, context, number=None, request=None):
+    if not pool_api:
+        res = dict(
+            status=NumberPoolResponseStatus.ERROR,
+            pool_id=None,
+            number=None,
+            msg=NumberPoolResponseMessages.POOL_UNAVAILABLE,
+        )
+        warn(res)
+        return res
+
+    target_area_codes = None
+    sid_targeting_to_cache = None
+    if pool_api.is_area_code_pool(pool_id):
+        target_area_codes, sid_targeting_to_cache = get_target_area_codes(
+            pool_api, pool_id, context, number=number
+        )
+
+    return _lease_pool_number_with_targets(
+        pool_api,
+        pool_id,
+        context,
+        target_area_codes,
+        sid_targeting_to_cache,
+        number=number,
+        request=request,
+    )
+
+
+async def async_get_pool_number(pool_api, pool_id, context, number=None, request=None):
+    if not pool_api:
+        res = dict(
+            status=NumberPoolResponseStatus.ERROR,
+            pool_id=None,
+            number=None,
+            msg=NumberPoolResponseMessages.POOL_UNAVAILABLE,
+        )
+        warn(res)
+        return res
+
+    target_area_codes = None
+    sid_targeting_to_cache = None
+    if pool_api.is_area_code_pool(pool_id):
+        target_area_codes, sid_targeting_to_cache = await async_get_target_area_codes(
+            pool_api, pool_id, context, number=number
+        )
+
+    return _lease_pool_number_with_targets(
+        pool_api,
+        pool_id,
+        context,
+        target_area_codes,
+        sid_targeting_to_cache,
+        number=number,
+        request=request,
+    )
+
+
 def set_pool_cookie(response, data, headers, max_age=POOL_COOKIE_MAX_AGE):
     dbg(f"Setting pool cookie: {data}")
     response.set_cookie(
@@ -422,14 +602,13 @@ def set_pool_cookie(response, data, headers, max_age=POOL_COOKIE_MAX_AGE):
     )
 
 
-def handle_pool_request(zar, props, cookie, headers, request, response):
-    start = time.time()
+def _prepare_pool_request(zar, props, cookie, headers, request):
     use_pool = False
     pool_sesh = {}
     pool_id = props.get("pool_id", None)
     if not pool_id:
         dbg("No pool ID on request")
-        return
+        return None
 
     pool_id = int(pool_id)
     pool_context = props.get("pool_context", None) or {}
@@ -472,11 +651,12 @@ def handle_pool_request(zar, props, cookie, headers, request, response):
         pool_context,
         headers,
     )
+    return pool_id, sid, pool_sesh, pool_number, request_context
 
-    global pool_api
-    pool_resp = get_pool_number(
-        pool_api, pool_id, request_context, number=pool_number, request=request
-    )
+
+def _finish_pool_request(
+    pool_id, sid, pool_sesh, pool_resp, props, headers, response, start
+):
     dbg(f"{sid}: {pool_resp}")
 
     # NOTE: numeric pool IDs get coerced to str in json.dumps, so we need to
@@ -494,6 +674,38 @@ def handle_pool_request(zar, props, cookie, headers, request, response):
 
     dbg(f"took: {time.time() - start:0.3f}s")
     return pool_resp
+
+
+def handle_pool_request(zar, props, cookie, headers, request, response):
+    start = time.time()
+    prepared = _prepare_pool_request(zar, props, cookie, headers, request)
+    if not prepared:
+        return None
+
+    pool_id, sid, pool_sesh, pool_number, request_context = prepared
+    global pool_api
+    pool_resp = get_pool_number(
+        pool_api, pool_id, request_context, number=pool_number, request=request
+    )
+    return _finish_pool_request(
+        pool_id, sid, pool_sesh, pool_resp, props, headers, response, start
+    )
+
+
+async def async_handle_pool_request(zar, props, cookie, headers, request, response):
+    start = time.time()
+    prepared = _prepare_pool_request(zar, props, cookie, headers, request)
+    if not prepared:
+        return None
+
+    pool_id, sid, pool_sesh, pool_number, request_context = prepared
+    global pool_api
+    pool_resp = await async_get_pool_number(
+        pool_api, pool_id, request_context, number=pool_number, request=request
+    )
+    return _finish_pool_request(
+        pool_id, sid, pool_sesh, pool_resp, props, headers, response, start
+    )
 
 
 @router.post("/page", response_model=Dict[str, Any])
@@ -535,7 +747,7 @@ async def page(
 
     pool_data = None
     try:
-        pool_data = handle_pool_request(
+        pool_data = await async_handle_pool_request(
             zar, body["properties"], _zar_pool, headers, request, response
         )
         if pool_data and pool_api:

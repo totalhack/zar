@@ -54,6 +54,7 @@ class Settings(BaseSettings):
 
     MAXMIND_GEOIP_ACCOUNT_ID: Union[int, None] = None
     MAXMIND_GEOIP_LICENSE_KEY: Union[str, None] = None
+    MAXMIND_GEOIP_DB_PATH: Union[str, None] = None
 
     @field_validator("BING_SOURCE_IDS", mode="before")
     @classmethod

@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import json
 import time
@@ -122,6 +123,98 @@ def test_get_area_codes_from_context_disables_geoip_with_gip_zero(
     assert zar_endpoints.get_area_codes_from_context(context) is None
 
 
+def _fail_all_geoip_lookups(monkeypatch):
+    def fail(ip):
+        raise AssertionError("geoip should not run")
+
+    async def async_fail(ip):
+        raise AssertionError("geoip should not run")
+
+    monkeypatch.setattr(zar_endpoints, "geoip_area_codes_from_ip", fail)
+    monkeypatch.setattr(zar_endpoints, "geoip_db_area_codes_from_ip", fail)
+    monkeypatch.setattr(zar_endpoints, "async_geoip_area_codes_from_ip", async_fail)
+    monkeypatch.setattr(
+        zar_endpoints,
+        "rb_warning",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError(f"unexpected rb_warning: {args}")
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "pl=1",
+        "pl=1&gip=",
+        "pl=1&gip=0",
+        "pl=1&gip=3",
+        "pl=1&gip=true",
+        "pl=1&gip=%20",
+    ],
+)
+def test_targeting_skips_geoip_when_gip_missing_blank_or_unsupported(
+    monkeypatch, query
+):
+    monkeypatch.setattr(settings, "SESSION_SOURCE_PARAM", None)
+    _fail_all_geoip_lookups(monkeypatch)
+
+    def make_context():
+        return {
+            "ip": "8.8.8.8",
+            "latest_context": {"url": f"http://localhost:8080/one?{query}"},
+        }
+
+    sync_context = make_context()
+    async_context = make_context()
+
+    assert zar_endpoints.get_targeting_from_context(sync_context) is None
+    assert (
+        asyncio.run(zar_endpoints.async_get_targeting_from_context(async_context))
+        is None
+    )
+    assert "area_code_source" not in sync_context["latest_context"]
+    assert "area_code_source" not in async_context["latest_context"]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "pl=1&loc_interest_ms=&loc_physical_ms=9002212",
+        "pl=1&loc_interest_ms=9002212",
+        "pl=1&loc_physical_ms=9002212&loc_interest_ms=1012873",
+        "pl=1&loc_physical_ms=9002212&loc_interest_ms=1018455&gm=2",
+        "pl=1&loc_physical_ms=9002212&loc_interest_ms=1018455&gm=3",
+        "pl=1&loc_physical_ms=XYZ",
+        "s=bing&pl=1&loc_physical_ms=63978",
+        "pl=1&loc_physical_ms=9002212&gip=1",
+        "pl=1&loc_physical_ms=9002212&gip=2",
+    ],
+)
+def test_criteria_targeting_matches_between_sync_and_async_without_geoip(
+    client, monkeypatch, query
+):
+    if not zar_endpoints.CRITERIA_AREA_CODES:
+        pytest.skip("Criteria area codes are not loaded")
+
+    monkeypatch.setattr(settings, "SESSION_SOURCE_PARAM", None)
+    _fail_all_geoip_lookups(monkeypatch)
+
+    url = f"http://localhost:8080/one?{query}"
+    sync_result = zar_endpoints.get_targeting_from_context(
+        {"ip": "8.8.8.8", "latest_context": {"url": url}}
+    )
+    async_result = asyncio.run(
+        zar_endpoints.async_get_targeting_from_context(
+            {"ip": "8.8.8.8", "latest_context": {"url": url}}
+        )
+    )
+
+    assert sync_result == async_result
+    if sync_result:
+        assert sync_result["source"] == "criteria"
+
+
 def test_get_area_codes_from_context_requires_session_source_param_for_geoip(
     monkeypatch,
 ):
@@ -175,6 +268,113 @@ def test_get_area_codes_from_context_allows_non_empty_session_source_for_geoip(
 
     assert zar_endpoints.get_area_codes_from_context(context) == ["401"]
     assert context["latest_context"]["area_code_source"] == "geoip"
+
+
+def test_get_area_codes_from_context_uses_geoip_db_for_gip_two(monkeypatch):
+    monkeypatch.setattr(settings, "SESSION_SOURCE_PARAM", None)
+    monkeypatch.setattr(
+        zar_endpoints,
+        "geoip_area_codes_from_ip",
+        lambda ip: (_ for _ in ()).throw(AssertionError("web service should not run")),
+    )
+    monkeypatch.setattr(
+        zar_endpoints,
+        "geoip_db_area_codes_from_ip",
+        lambda ip: ["401", "339"],
+    )
+
+    context = {
+        "ip": "8.8.8.8",
+        "latest_context": {"url": "http://localhost:8080/one?pl=1&gip=2"},
+    }
+
+    targeting = zar_endpoints.get_targeting_from_context(context)
+
+    assert targeting == {"area_codes": ["401", "339"], "source": "geoip_db"}
+    assert context["latest_context"]["area_code_source"] == "geoip_db"
+
+
+def test_get_area_codes_from_context_gip_two_requires_session_source_param(
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "SESSION_SOURCE_PARAM", "src")
+    monkeypatch.setattr(
+        zar_endpoints,
+        "geoip_db_area_codes_from_ip",
+        lambda ip: (_ for _ in ()).throw(AssertionError("geoip db should not run")),
+    )
+
+    context = {
+        "ip": "8.8.8.8",
+        "latest_context": {"url": "http://localhost:8080/one?pl=1&gip=2"},
+    }
+
+    assert zar_endpoints.get_area_codes_from_context(context) is None
+
+
+def test_async_get_targeting_from_context_uses_geoip_db_for_gip_two(monkeypatch):
+    monkeypatch.setattr(settings, "SESSION_SOURCE_PARAM", None)
+
+    async def fail_async_web_service(ip):
+        raise AssertionError("web service should not run")
+
+    monkeypatch.setattr(
+        zar_endpoints, "async_geoip_area_codes_from_ip", fail_async_web_service
+    )
+    monkeypatch.setattr(
+        zar_endpoints,
+        "geoip_db_area_codes_from_ip",
+        lambda ip: ["401"],
+    )
+
+    context = {
+        "ip": "8.8.8.8",
+        "latest_context": {"url": "http://localhost:8080/one?pl=1&gip=2"},
+    }
+
+    targeting = asyncio.run(zar_endpoints.async_get_targeting_from_context(context))
+
+    assert targeting == {"area_codes": ["401"], "source": "geoip_db"}
+
+
+def test_geoip_db_area_codes_from_ip_reads_local_db_without_redis(monkeypatch):
+    fake_response = SimpleNamespace(
+        country=SimpleNamespace(iso_code="US"),
+        subdivisions=SimpleNamespace(most_specific=SimpleNamespace(iso_code="RI")),
+        location=SimpleNamespace(latitude=41.82, longitude=-71.41),
+    )
+    fake_reader = FakeGeoIPClient(response=fake_response)
+
+    monkeypatch.setattr(
+        geo_module,
+        "get_number_pool_conn",
+        lambda: (_ for _ in ()).throw(AssertionError("redis should not be used")),
+    )
+    monkeypatch.setattr(geo_module, "get_maxmind_geoip_db_reader", lambda: fake_reader)
+    monkeypatch.setattr(
+        geo_module,
+        "_rank_area_codes_for_geoip_location",
+        lambda country, subdivision, lat, lon: ["401", "339"],
+    )
+
+    assert geo_module.geoip_db_area_codes_from_ip("8.8.8.8") == ["401", "339"]
+    assert fake_reader.calls == 1
+
+
+def test_geoip_db_area_codes_from_ip_returns_none_without_reader(monkeypatch):
+    monkeypatch.setattr(geo_module, "get_maxmind_geoip_db_reader", lambda: None)
+
+    assert geo_module.geoip_db_area_codes_from_ip("8.8.8.8") is None
+
+
+def test_geoip_db_area_codes_from_ip_returns_none_when_address_not_found(
+    monkeypatch,
+):
+    fake_reader = FakeGeoIPClient(error=geoip2.errors.AddressNotFoundError("not found"))
+    monkeypatch.setattr(geo_module, "get_maxmind_geoip_db_reader", lambda: fake_reader)
+
+    assert geo_module.geoip_db_area_codes_from_ip("8.8.8.8") is None
+    assert fake_reader.calls == 1
 
 
 def test_geoip_area_codes_from_ip_caches_minimal_area_codes_in_redis(monkeypatch):
@@ -357,3 +557,55 @@ def test_live_geoip_area_codes_for_rhode_island_ip(client):
 
     latest_context = number_ctx.get("request_context", {}).get("latest_context", {})
     assert latest_context.get("area_code_source") == "geoip"
+
+
+def test_live_geoip_db_area_codes_for_rhode_island_ip():
+    if not geo_module._resolve_maxmind_geoip_db_path():
+        pytest.skip("MaxMind GeoIP database is not available")
+
+    geo_module.close_maxmind_geoip_db()
+    try:
+        assert geo_module.get_maxmind_geoip_db_reader() is not None
+        area_codes = geo_module.geoip_db_area_codes_from_ip(LIVE_MAXMIND_TEST_IP)
+    finally:
+        geo_module.close_maxmind_geoip_db()
+
+    assert area_codes
+    assert area_codes[0] == "401"
+
+
+def test_live_geoip_db_endpoint_page_uses_gip_two(client):
+    if not geo_module._resolve_maxmind_geoip_db_path():
+        pytest.skip("MaxMind GeoIP database is not available")
+
+    if not zar_endpoints.pool_api:
+        pytest.skip("Number pool is not available")
+
+    zar_endpoints.pool_api._reset_pool(LIVE_AREA_CODE_POOL_ID, preserve=False)
+    client.cookies.clear()
+
+    req = copy.deepcopy(LIVE_PAGE_REQUEST)
+    url = f"{req['properties']['url']}&gip=2"
+    if settings.SESSION_SOURCE_PARAM:
+        url = f"{url}&{settings.SESSION_SOURCE_PARAM}=integration"
+
+    req["properties"]["url"] = url
+    req["properties"]["pool_context"] = {"url": url}
+
+    response = client.post(
+        f"{settings.API_V2_STR}/page",
+        json=req,
+        headers={"x-forwarded-for": LIVE_MAXMIND_TEST_IP},
+    )
+    assert response.status_code == 200, response.text
+
+    pool_data = response.json().get("pool_data", None)
+    assert pool_data
+    number = pool_data.get("number", "")
+    assert number.startswith("401")
+
+    number_ctx = zar_endpoints.pool_api.get_pool_number_context(number)
+    assert number_ctx
+
+    latest_context = number_ctx.get("request_context", {}).get("latest_context", {})
+    assert latest_context.get("area_code_source") == "geoip_db"

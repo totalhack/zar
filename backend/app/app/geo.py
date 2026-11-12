@@ -1,9 +1,12 @@
+import asyncio
 import csv
 import ipaddress
 import json
 import math
+import os
 from threading import Lock
 
+import geoip2.database
 import geoip2.errors
 import geoip2.webservice
 import pgeocode
@@ -21,6 +24,7 @@ MAXMIND_GEOIP_AREA_CODE_NEAR_LIMIT = 1
 MAXMIND_GEOIP_AREA_CODE_FAR_LIMIT = 3
 MAXMIND_GEOIP_CLOSEST_AREA_CODE_DISTANCE_THRESHOLD_MILES = 50
 MAXMIND_GEOIP_CACHE_KEY_PREFIX = "geoip:area_codes"
+DEFAULT_MAXMIND_GEOIP_DB_PATH = "/app/custom/GeoLite2-City.mmdb"
 
 SUPPORTED_MAXMIND_COUNTRY_CODES = {
     # "CA", # Canada
@@ -31,6 +35,14 @@ SUPPORTED_MAXMIND_COUNTRY_CODES = {
 _MAXMIND_GEOIP_CACHE_MISS = object()
 _MAXMIND_GEOIP_CLIENT = None
 _MAXMIND_GEOIP_CLIENT_LOCK = Lock()
+_MAXMIND_GEOIP_ASYNC_CLIENT = None
+_MAXMIND_GEOIP_ASYNC_CLIENT_LOOP = None
+
+_MAXMIND_GEOIP_DB_READER = None
+_MAXMIND_GEOIP_DB_READER_PATH = None
+_MAXMIND_GEOIP_DB_FAILED_PATH = None
+_MAXMIND_GEOIP_DB_UNCONFIGURED_WARNED = False
+_MAXMIND_GEOIP_DB_LOCK = Lock()
 
 
 def init_maxmind_geoip():
@@ -49,6 +61,19 @@ def close_maxmind_geoip():
             _MAXMIND_GEOIP_CLIENT = None
 
 
+async def async_close_maxmind_geoip():
+    global _MAXMIND_GEOIP_ASYNC_CLIENT, _MAXMIND_GEOIP_ASYNC_CLIENT_LOOP
+
+    client = _MAXMIND_GEOIP_ASYNC_CLIENT
+    _MAXMIND_GEOIP_ASYNC_CLIENT = None
+    _MAXMIND_GEOIP_ASYNC_CLIENT_LOOP = None
+    if client:
+        try:
+            await client.close()
+        except Exception as e:
+            warn(f"Could not close async MaxMind GeoIP client: {str(e)}")
+
+
 def get_maxmind_geoip_client():
     global _MAXMIND_GEOIP_CLIENT
 
@@ -64,6 +89,82 @@ def get_maxmind_geoip_client():
                 timeout=MAXMIND_GEOIP_TIMEOUT,
             )
         return _MAXMIND_GEOIP_CLIENT
+
+
+def get_async_maxmind_geoip_client():
+    global _MAXMIND_GEOIP_ASYNC_CLIENT, _MAXMIND_GEOIP_ASYNC_CLIENT_LOOP
+
+    if not (settings.MAXMIND_GEOIP_ACCOUNT_ID and settings.MAXMIND_GEOIP_LICENSE_KEY):
+        return None
+
+    running_loop = asyncio.get_running_loop()
+    if (
+        _MAXMIND_GEOIP_ASYNC_CLIENT is None
+        or _MAXMIND_GEOIP_ASYNC_CLIENT_LOOP is not running_loop
+    ):
+        _MAXMIND_GEOIP_ASYNC_CLIENT = geoip2.webservice.AsyncClient(
+            settings.MAXMIND_GEOIP_ACCOUNT_ID,
+            settings.MAXMIND_GEOIP_LICENSE_KEY,
+            host=MAXMIND_GEOIP_HOST,
+            timeout=MAXMIND_GEOIP_TIMEOUT,
+        )
+        _MAXMIND_GEOIP_ASYNC_CLIENT_LOOP = running_loop
+    return _MAXMIND_GEOIP_ASYNC_CLIENT
+
+
+def _resolve_maxmind_geoip_db_path():
+    configured_path = (settings.MAXMIND_GEOIP_DB_PATH or "").strip()
+    if configured_path:
+        return configured_path
+    if os.path.isfile(DEFAULT_MAXMIND_GEOIP_DB_PATH):
+        return DEFAULT_MAXMIND_GEOIP_DB_PATH
+    return None
+
+
+def init_maxmind_geoip_db():
+    return get_maxmind_geoip_db_reader()
+
+
+def close_maxmind_geoip_db():
+    global _MAXMIND_GEOIP_DB_READER, _MAXMIND_GEOIP_DB_READER_PATH
+    global _MAXMIND_GEOIP_DB_FAILED_PATH
+
+    with _MAXMIND_GEOIP_DB_LOCK:
+        if _MAXMIND_GEOIP_DB_READER:
+            _MAXMIND_GEOIP_DB_READER.close()
+            _MAXMIND_GEOIP_DB_READER = None
+        _MAXMIND_GEOIP_DB_READER_PATH = None
+        _MAXMIND_GEOIP_DB_FAILED_PATH = None
+
+
+def get_maxmind_geoip_db_reader():
+    global _MAXMIND_GEOIP_DB_READER, _MAXMIND_GEOIP_DB_READER_PATH
+    global _MAXMIND_GEOIP_DB_FAILED_PATH
+
+    db_path = _resolve_maxmind_geoip_db_path()
+    if not db_path:
+        return None
+
+    with _MAXMIND_GEOIP_DB_LOCK:
+        if _MAXMIND_GEOIP_DB_READER and _MAXMIND_GEOIP_DB_READER_PATH == db_path:
+            return _MAXMIND_GEOIP_DB_READER
+
+        if _MAXMIND_GEOIP_DB_READER:
+            _MAXMIND_GEOIP_DB_READER.close()
+            _MAXMIND_GEOIP_DB_READER = None
+            _MAXMIND_GEOIP_DB_READER_PATH = None
+
+        try:
+            _MAXMIND_GEOIP_DB_READER = geoip2.database.Reader(db_path)
+            _MAXMIND_GEOIP_DB_READER_PATH = db_path
+            _MAXMIND_GEOIP_DB_FAILED_PATH = None
+            info(f"Initialized MaxMind GeoIP database reader from {db_path}")
+            return _MAXMIND_GEOIP_DB_READER
+        except Exception as e:
+            if _MAXMIND_GEOIP_DB_FAILED_PATH != db_path:
+                error(f"Could not open MaxMind GeoIP database at {db_path}: {str(e)}")
+                _MAXMIND_GEOIP_DB_FAILED_PATH = db_path
+            return None
 
 
 AREA_CODES = {
@@ -2556,7 +2657,7 @@ def _rank_area_codes_for_geoip_location(
     return [candidate[3] for candidate in candidates[:limit]] or None
 
 
-def geoip_area_codes_from_ip(ip):
+def _normalize_global_ip(ip):
     if not ip:
         return None
 
@@ -2568,31 +2669,10 @@ def geoip_area_codes_from_ip(ip):
     if not parsed_ip.is_global:
         return None
 
-    cached = _get_cached_maxmind_geoip_lookup(ip)
-    if cached is not _MAXMIND_GEOIP_CACHE_MISS:
-        return cached
+    return str(parsed_ip)
 
-    client = get_maxmind_geoip_client()
-    if not client:
-        return None
 
-    try:
-        response = client.city(ip)
-    except geoip2.errors.AddressNotFoundError:
-        info(f"MaxMind GeoIP address not found for {ip}")
-        _set_cached_maxmind_geoip_lookup(ip, None)
-        return None
-    except (
-        geoip2.errors.AuthenticationError,
-        geoip2.errors.HTTPError,
-        geoip2.errors.InvalidRequestError,
-        geoip2.errors.OutOfQueriesError,
-        geoip2.errors.PermissionRequiredError,
-        geoip2.errors.GeoIP2Error,
-    ) as e:
-        warn(f"MaxMind GeoIP lookup failed for {ip}: {str(e)}")
-        return None
-
+def _area_codes_from_city_response(response):
     country_iso_code = (response.country.iso_code or "").upper() or None
     subdivision_iso_code = response.subdivisions.most_specific.iso_code
     subdivision_iso_code = (
@@ -2601,14 +2681,103 @@ def geoip_area_codes_from_ip(ip):
     lat = response.location.latitude
     lon = response.location.longitude
 
-    area_codes = _rank_area_codes_for_geoip_location(
+    return _rank_area_codes_for_geoip_location(
         country_iso_code,
         subdivision_iso_code,
         lat,
         lon,
     )
-    _set_cached_maxmind_geoip_lookup(ip, area_codes)
+
+
+def geoip_area_codes_from_ip(ip):
+    normalized_ip = _normalize_global_ip(ip)
+    if not normalized_ip:
+        return None
+
+    cached = _get_cached_maxmind_geoip_lookup(normalized_ip)
+    if cached is not _MAXMIND_GEOIP_CACHE_MISS:
+        return cached
+
+    client = get_maxmind_geoip_client()
+    if not client:
+        return None
+
+    try:
+        response = client.city(normalized_ip)
+    except geoip2.errors.AddressNotFoundError:
+        info(f"MaxMind GeoIP address not found for {normalized_ip}")
+        _set_cached_maxmind_geoip_lookup(normalized_ip, None)
+        return None
+    except Exception as e:
+        warn(f"MaxMind GeoIP lookup failed for {normalized_ip}: {str(e)}")
+        return None
+
+    area_codes = _area_codes_from_city_response(response)
+    _set_cached_maxmind_geoip_lookup(normalized_ip, area_codes)
     return area_codes
+
+
+async def async_geoip_area_codes_from_ip(ip):
+    normalized_ip = _normalize_global_ip(ip)
+    if not normalized_ip:
+        return None
+
+    cached = _get_cached_maxmind_geoip_lookup(normalized_ip)
+    if cached is not _MAXMIND_GEOIP_CACHE_MISS:
+        return cached
+
+    client = get_async_maxmind_geoip_client()
+    if not client:
+        return None
+
+    try:
+        response = await asyncio.wait_for(
+            client.city(normalized_ip),
+            timeout=MAXMIND_GEOIP_TIMEOUT,
+        )
+    except geoip2.errors.AddressNotFoundError:
+        info(f"MaxMind GeoIP address not found for {normalized_ip}")
+        _set_cached_maxmind_geoip_lookup(normalized_ip, None)
+        return None
+    except asyncio.TimeoutError:
+        warn(
+            f"MaxMind GeoIP lookup timed out for {normalized_ip} "
+            f"after {MAXMIND_GEOIP_TIMEOUT}s"
+        )
+        return None
+    except Exception as e:
+        warn(f"MaxMind GeoIP lookup failed for {normalized_ip}: {str(e)}")
+        return None
+
+    area_codes = _area_codes_from_city_response(response)
+    _set_cached_maxmind_geoip_lookup(normalized_ip, area_codes)
+    return area_codes
+
+
+def geoip_db_area_codes_from_ip(ip):
+    global _MAXMIND_GEOIP_DB_UNCONFIGURED_WARNED
+
+    normalized_ip = _normalize_global_ip(ip)
+    if not normalized_ip:
+        return None
+
+    reader = get_maxmind_geoip_db_reader()
+    if not reader:
+        if not _MAXMIND_GEOIP_DB_UNCONFIGURED_WARNED:
+            warn("MaxMind GeoIP database reader is not configured")
+            _MAXMIND_GEOIP_DB_UNCONFIGURED_WARNED = True
+        return None
+
+    try:
+        response = reader.city(normalized_ip)
+    except geoip2.errors.AddressNotFoundError:
+        info(f"MaxMind GeoIP DB address not found for {normalized_ip}")
+        return None
+    except Exception as e:
+        warn(f"MaxMind GeoIP DB lookup failed for {normalized_ip}: {str(e)}")
+        return None
+
+    return _area_codes_from_city_response(response)
 
 
 CRITERIA_AREA_CODES = {}

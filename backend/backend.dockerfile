@@ -29,3 +29,17 @@ RUN bash -c "if [ $INSTALL_DEV == 'true' ] ; then poetry install --no-root ; els
 COPY ./app /app
 
 ENV PYTHONPATH=/app
+
+# Changing this value forces the download below to re-run instead of using the layer cache.
+ARG GEOLITE2_REFRESH=
+# Credentials come from BuildKit secrets (never ARG/ENV) so they stay out of image history.
+RUN --mount=type=secret,id=maxmind_account_id \
+    --mount=type=secret,id=maxmind_license_key \
+    if [ -s /run/secrets/maxmind_account_id ] && [ -s /run/secrets/maxmind_license_key ]; then \
+        mkdir -p /app/custom \
+        && curl -fsSL -u "$(cat /run/secrets/maxmind_account_id):$(cat /run/secrets/maxmind_license_key)" \
+            "https://download.maxmind.com/geoip/databases/GeoLite2-City/download?suffix=tar.gz" \
+        | tar -xz --strip-components=1 --wildcards -C /app/custom '*/GeoLite2-City.mmdb'; \
+    else \
+        echo "MaxMind secrets not provided; skipping GeoLite2-City download"; \
+    fi

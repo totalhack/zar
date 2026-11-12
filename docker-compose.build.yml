@@ -1,0 +1,15 @@
+# Build-only overlay; kept out of docker-compose.yml so `docker stack deploy` never sees these secrets.
+services:
+  backend:
+    build:
+      args:
+        GEOLITE2_REFRESH: ${GEOLITE2_REFRESH-}
+      secrets:
+        - maxmind_account_id
+        - maxmind_license_key
+
+secrets:
+  maxmind_account_id:
+    environment: MAXMIND_GEOIP_ACCOUNT_ID
+  maxmind_license_key:
+    environment: MAXMIND_GEOIP_LICENSE_KEY

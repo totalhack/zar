@@ -2,7 +2,7 @@ services:
   db:
     image: mysql:5.7.42
     ports:
-      - "3306:3306"
+      - "${DB_HOST_PORT:-3306}:3306"
     command: --default-authentication-plugin=mysql_native_password
     env_file:
       - .env

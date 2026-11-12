@@ -6,7 +6,14 @@ import uvicorn.protocols.utils
 from app.core.config import settings
 from app.core.logging import default_logger, dbg, info, warn, error
 from app.db.session import database
-from app.geo import close_maxmind_geoip, init_criteria_area_codes, init_maxmind_geoip
+from app.geo import (
+    async_close_maxmind_geoip,
+    close_maxmind_geoip,
+    close_maxmind_geoip_db,
+    init_criteria_area_codes,
+    init_maxmind_geoip,
+    init_maxmind_geoip_db,
+)
 from app.utils import extract_header_params
 
 
@@ -40,12 +47,15 @@ async def lifespan(app):
         init_criteria_area_codes()
     if settings.MAXMIND_GEOIP_ACCOUNT_ID and settings.MAXMIND_GEOIP_LICENSE_KEY:
         init_maxmind_geoip()
+    init_maxmind_geoip_db()
 
     print("FastAPI app started with async database connection")
     try:
         yield  # Hand control to the app
     finally:
+        await async_close_maxmind_geoip()
         close_maxmind_geoip()
+        close_maxmind_geoip_db()
         await database.disconnect()
 
 

@@ -561,6 +561,48 @@ def test_endpoint_page_uses_sid_cached_geoip_targeting_with_gip_zero(
     assert calls["count"] == 1
 
 
+def test_endpoint_area_code_pool_without_gip_never_calls_geoip(
+    client: TestClient, monkeypatch
+) -> None:
+    reset_pool(client, pool_id=AREA_CODE_POOL_ID)
+    client.cookies.clear()
+    monkeypatch.setattr(settings, "SESSION_SOURCE_PARAM", None)
+
+    def fail(ip):
+        raise AssertionError("geoip should not run")
+
+    async def async_fail(ip):
+        raise AssertionError("geoip should not run")
+
+    monkeypatch.setattr(zar_endpoints, "geoip_area_codes_from_ip", fail)
+    monkeypatch.setattr(zar_endpoints, "geoip_db_area_codes_from_ip", fail)
+    monkeypatch.setattr(zar_endpoints, "async_geoip_area_codes_from_ip", async_fail)
+
+    for url in ["http://localhost:8080/one?pl=1", "http://localhost:8080/one?pl=1&gip="]:
+        client.cookies.clear()
+        resp, data = page_with_pool(client, pool_id=AREA_CODE_POOL_ID, url=url)
+        pool_data = data["pool_data"]
+        assert pool_data["status"] == NumberPoolResponseStatus.SUCCESS
+        assert pool_data["number"]
+        targeting = (
+            pool_data.get("sid_ctx", {})
+            .get("pool_targeting", {})
+            .get(str(AREA_CODE_POOL_ID))
+        )
+        assert not targeting
+
+    reset_pool(client, pool_id=AREA_CODE_POOL_ID)
+    client.cookies.clear()
+    resp, data = page(client)
+    req = copy.deepcopy(SAMPLE_NUMBER_POOL_REQUEST)
+    req["pool_id"] = AREA_CODE_POOL_ID
+    req["context"] = {"url": "http://localhost:8080/one?pl=1"}
+    resp = client.post(f"{settings.API_V2_STR}/number_pool", json=req)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == NumberPoolResponseStatus.SUCCESS
+    assert resp.json()["number"]
+
+
 def test_endpoint_number_pool_no_sid(client: TestClient) -> None:
     resp = client.post(
         f"{settings.API_V2_STR}/number_pool", json=SAMPLE_NUMBER_POOL_REQUEST
