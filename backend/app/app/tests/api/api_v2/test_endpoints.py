@@ -578,7 +578,10 @@ def test_endpoint_area_code_pool_without_gip_never_calls_geoip(
     monkeypatch.setattr(zar_endpoints, "geoip_db_area_codes_from_ip", fail)
     monkeypatch.setattr(zar_endpoints, "async_geoip_area_codes_from_ip", async_fail)
 
-    for url in ["http://localhost:8080/one?pl=1", "http://localhost:8080/one?pl=1&gip="]:
+    for url in [
+        "http://localhost:8080/one?pl=1",
+        "http://localhost:8080/one?pl=1&gip=",
+    ]:
         client.cookies.clear()
         resp, data = page_with_pool(client, pool_id=AREA_CODE_POOL_ID, url=url)
         pool_data = data["pool_data"]
@@ -1052,9 +1055,7 @@ def test_endpoint_track_call_adds_trusted_trestle_zip(
     }
 
     trestle_data["carrier"] = "Updated Wireless"
-    retry_resp = client.post(
-        f"{settings.API_V2_STR}/track_call", json=track_call_req
-    )
+    retry_resp = client.post(f"{settings.API_V2_STR}/track_call", json=track_call_req)
     assert retry_resp.status_code == 200, retry_resp.text
 
     db.rollback()
@@ -1158,9 +1159,7 @@ def test_endpoint_track_call_stores_trestle_no_result(
     assert enrichment.trust_reason == "not_applicable"
     assert enrichment.properties is None
     assert (
-        db.query(models.TrackCall)
-        .filter(models.TrackCall.call_id == call_id)
-        .first()
+        db.query(models.TrackCall).filter(models.TrackCall.call_id == call_id).first()
         is None
     )
 
