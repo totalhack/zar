@@ -270,6 +270,7 @@ class NumberPoolAPI:
                                     f"Adding {len(numbers)} numbers for pool {pool_id}"
                                 )
                                 self._add_numbers(pool_id, numbers)
+                            self._expire_legacy_session_number_hash(pool_id)
                             counts[pool["name"]] = len(numbers)
                     except LockError:
                         errors.append(
@@ -773,6 +774,11 @@ class NumberPoolAPI:
             number,
             ex=NUMBER_POOL_MAX_RENEWAL_AGE,
         )
+
+    def _expire_legacy_session_number_hash(self, pool_id):
+        hash_name = self._get_session_number_hash_name(pool_id)
+        if self.conn.ttl(hash_name) == -1:
+            self.conn.expire(hash_name, NUMBER_POOL_MAX_RENEWAL_AGE)
 
     def _remove_session_number(self, pool_id, sid, expected_number=None):
         if not sid:

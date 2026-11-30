@@ -485,3 +485,25 @@ def test_get_number_pool_conn_verifies_connection_with_ping(monkeypatch):
         number_pool_module.number_pool_conn = prev_conn
 
 
+def test_init_pools_sets_seven_day_ttl_on_legacy_sid_hash_once():
+    from app.number_pool import NUMBER_POOL_MAX_RENEWAL_AGE
+
+    hash_name = pool_api._get_session_number_hash_name(DEFAULT_POOL_ID)
+    pool_api.conn.delete(hash_name)
+    pool_api.conn.hset(hash_name, "legacy-sid", "5554441234")
+    assert pool_api.conn.ttl(hash_name) == -1
+
+    try:
+        pool_api.init_pools(pool_ids=[DEFAULT_POOL_ID])
+        ttl = pool_api.conn.ttl(hash_name)
+        assert 0 < ttl <= NUMBER_POOL_MAX_RENEWAL_AGE
+
+        # Subsequent init_pools must not extend an already-set TTL
+        pool_api.conn.expire(hash_name, 120)
+        pool_api.init_pools(pool_ids=[DEFAULT_POOL_ID])
+        assert 0 < pool_api.conn.ttl(hash_name) <= 120
+    finally:
+        pool_api.conn.delete(hash_name)
+
+
+
