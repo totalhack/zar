@@ -184,3 +184,24 @@ def test_trusted_trestle_zip_rejects_distant_area_code_without_from_zip(
     monkeypatch.setattr(trestle, "_zip_to_area_code_distance", lambda *args: 30)
 
     assert trestle.get_trusted_trestle_zip("4015550100", None, "401", "secret") is None
+
+
+def test_get_trestle_lookup_reuses_thread_local_session(monkeypatch):
+    calls = []
+
+    class FakeSession:
+        def get(self, url, headers, params, timeout):
+            calls.append((url, headers, params, timeout))
+            return FakeResponse()
+
+    fake_session = FakeSession()
+    monkeypatch.setattr(trestle, "_get_trestle_session", lambda: fake_session)
+
+    res1 = trestle.get_trestle_lookup("4015550101", "secret")
+    res2 = trestle.get_trestle_lookup("4015550102", "secret")
+
+    assert res1["status"] == "success"
+    assert res2["status"] == "success"
+    assert len(calls) == 2
+    assert calls[0][1] == {"x-api-key": "secret"}
+

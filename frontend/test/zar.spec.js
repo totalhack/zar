@@ -27,17 +27,19 @@ vi.mock("../src/utils", () => ({
   isFunc: (f) => typeof f === "function"
 }));
 
-import { __test__, zar } from "../src/zar.js";
+import { __test__, zar, Analytics } from "../src/zar.js";
 
 let sessionStorageState;
 
 const {
+  getDefaultApiUrl,
   extractPhoneNumber,
   overlayPhoneNumber,
   revertOverlayNumbers,
   drainPoolDataLayer,
   getPoolId,
   initPoolDataLayerObserver,
+  initTrackingPool,
   renewTrackingPool,
   resetPoolStateForTests
 } = __test__;
@@ -142,7 +144,7 @@ describe("initPoolDataLayerObserver", () => {
           url: "https://example.com/?pl=1",
           location: { "Best Zip": "85013" }
         },
-        properties: { zar: { vid: null } }
+        properties: { zar: { vid: null }, is_bot: false }
       }
     });
   });
@@ -332,6 +334,64 @@ describe("zar plugin behaviors", () => {
 
     expect(out.properties.url).toBe(window.location.href);
     expect(out.properties.referrer).toBe("https://ref.example/");
+    expect(out.properties.is_bot).toBe(false);
+  });
+
+  it("trackStart and pageStart preserve caller url/referrer and keep empty referrer string", () => {
+    Object.defineProperty(document, "referrer", {
+      value: "",
+      configurable: true
+    });
+    const plugin = zar({ apiUrl: "https://api.example", poolConfig: null });
+
+    const trackCustom = plugin.trackStart({
+      payload: {
+        properties: {
+          url: "https://example.com/custom",
+          referrer: "https://custom-ref.example/"
+        }
+      },
+      config: plugin.config,
+      instance: {}
+    });
+    expect(trackCustom.properties.url).toBe("https://example.com/custom");
+    expect(trackCustom.properties.referrer).toBe("https://custom-ref.example/");
+
+    const trackEmptyRef = plugin.trackStart({
+      payload: { properties: {} },
+      config: plugin.config,
+      instance: {}
+    });
+    expect(trackEmptyRef.properties.referrer).toBe("");
+
+    const pageCustom = plugin.pageStart({
+      payload: { properties: { referrer: "https://custom-page-ref.example/" } },
+      config: plugin.config,
+      instance: {}
+    });
+    expect(pageCustom.properties.referrer).toBe("https://custom-page-ref.example/");
+  });
+
+  it("methods.initTrackingPool handles null poolConfig without throwing or mutating", async () => {
+    const inst1 = Analytics({
+      app: "test",
+      plugins: [zar({ apiUrl: "https://api.example", poolConfig: null })]
+    });
+    const intervals = await inst1.plugins.zar.initTrackingPool({
+      poolConfig: null
+    });
+    expect(intervals).toEqual({});
+
+    const origCfg = { poolId: 10, overlayQuerySelector: ".missing" };
+    const inst2 = Analytics({
+      app: "test",
+      plugins: [zar({ apiUrl: "https://api.example", poolConfig: origCfg })]
+    });
+    httpPostMock.mockResolvedValueOnce({ status: "error", number: null });
+    await inst2.plugins.zar.initTrackingPool({
+      poolConfig: { poolId: 20 }
+    });
+    expect(origCfg.poolId).toBe(10);
   });
 });
 
@@ -436,5 +496,163 @@ describe("renewTrackingPool failure recovery", () => {
     });
     expect(resp.status).toBe("error");
     expect(resp.msg).not.toBe("stopped");
+  });
+
+  it("allows retry within min renewal window after a network failure and marks inactive on error response", async () => {
+    window.zarPoolData = {
+      status: "success",
+      pool_id: 123,
+      number: "5551234567"
+    };
+
+    httpPostMock
+      .mockRejectedValueOnce(new Error("transient"))
+      .mockResolvedValueOnce({ status: "error", msg: "expired", number: null });
+
+    const first = await renewTrackingPool({
+      apiUrl: "https://api.example",
+      checkLastRenewal: true
+    });
+    expect(first.status).toBe("error");
+
+    const second = await renewTrackingPool({
+      apiUrl: "https://api.example",
+      checkLastRenewal: true
+    });
+    expect(httpPostMock).toHaveBeenCalledTimes(2);
+    expect(second.status).toBe("error");
+    expect(window.zarPoolData.status).toBe("error");
+
+    const third = await renewTrackingPool({
+      apiUrl: "https://api.example",
+      checkLastRenewal: false
+    });
+    expect(third).toEqual({ status: "error", msg: "inactive" });
+    expect(httpPostMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("handles null renewal response safely even when initCallback is set", async () => {
+    window.zarPoolData = {
+      status: "success",
+      pool_id: 123,
+      number: "5551234567"
+    };
+    httpPostMock.mockResolvedValueOnce(null);
+    const initCallback = vi.fn();
+
+    const resp = await renewTrackingPool({
+      apiUrl: "https://api.example",
+      initCallback,
+      checkLastRenewal: false
+    });
+    expect(resp).toEqual({
+      status: "error",
+      msg: "empty response",
+      renew: true
+    });
+    expect(initCallback).toHaveBeenCalledWith(resp);
+    expect(window.zarPoolData.status).toBe("error");
+  });
+});
+
+describe("frontend bug fixes", () => {
+  it("getDefaultApiUrl uses a single colon after protocol", () => {
+    expect(getDefaultApiUrl()).toBe("https://example.com/api/v2");
+  });
+
+  it("preserves non-dash phone formats and child elements across re-overlays", () => {
+    document.body.innerHTML = "";
+    const a = document.createElement("a");
+    a.href = "tel:6505551234";
+    a.innerHTML = '<svg class="icon"></svg> (650) 555-1234';
+    a.innerText = "(650) 555-1234";
+    document.body.appendChild(a);
+
+    overlayPhoneNumber({ elems: [a], number: "6505550000" });
+    expect(a.innerHTML).toContain('<svg class="icon"></svg>');
+    expect(a.innerHTML).toContain("(650) 555-0000");
+
+    overlayPhoneNumber({ elems: [a], number: "6505559999", force: true });
+    expect(a.innerHTML).toContain('<svg class="icon"></svg>');
+    expect(a.innerHTML).toContain("(650) 555-9999");
+
+    revertOverlayNumbers({ elems: [a] });
+    expect(a.innerHTML).toBe('<svg class="icon"></svg> (650) 555-1234');
+  });
+
+  it("initTrackingPool handles null poolConfig and empty selector matches without starting intervals", async () => {
+    const resNull = await initTrackingPool({
+      poolData: null,
+      poolConfig: null,
+      apiUrl: "https://api.example"
+    });
+    expect(resNull).toEqual({});
+
+    document.body.innerHTML = "";
+    const initCallback = vi.fn();
+    const intervals = await initTrackingPool({
+      poolData: { status: "success", pool_id: 77, number: "5551234567" },
+      poolConfig: {
+        poolId: 77,
+        overlayQuerySelector: ".does-not-exist",
+        initCallback
+      },
+      apiUrl: "https://api.example"
+    });
+    expect(intervals[77]).toBeUndefined();
+    expect(initCallback).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "error" })
+    );
+  });
+
+  it("initTrackingPool replaces existing interval and visibility listener on re-init", async () => {
+    vi.useFakeTimers();
+    try {
+      document.body.innerHTML = '<a class="ph" href="tel:6505551234">650-555-1234</a>';
+      httpPostMock.mockResolvedValue({
+        status: "success",
+        pool_id: 88,
+        number: "6505550000"
+      });
+      const cfg = {
+        poolId: 88,
+        overlayQuerySelector: ".ph",
+        renewalInterval: 30000
+      };
+      const poolData = { status: "success", pool_id: 88, number: "6505550000" };
+
+      await initTrackingPool({ poolData, poolConfig: cfg, apiUrl: "https://api.example" });
+      await initTrackingPool({ poolData, poolConfig: cfg, apiUrl: "https://api.example" });
+
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(httpPostMock).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(11000);
+      Object.defineProperty(document, "visibilityState", {
+        value: "visible",
+        configurable: true
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+      await Promise.resolve();
+      expect(httpPostMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("overlayPhoneNumber formats dot/space/paren variants independently per element", () => {
+    document.body.innerHTML = "";
+    const el1 = document.createElement("span");
+    el1.innerText = "650.555.1111";
+    const el2 = document.createElement("span");
+    el2.innerText = "(650) 555 2222";
+    const el3 = document.createElement("span");
+    el3.innerText = "650 555 3333";
+    document.body.append(el1, el2, el3);
+
+    overlayPhoneNumber({ elems: [el1, el2, el3], number: "4015559876" });
+    expect(el1.textContent).toBe("401.555.9876");
+    expect(el2.textContent).toBe("(401) 555 9876");
+    expect(el3.textContent).toBe("401 555 9876");
   });
 });

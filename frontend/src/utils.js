@@ -24,23 +24,11 @@ export function isFunc(value) {
   );
 }
 
+var BOT_REGEX = /bot|spider|crawl|mediapartners|Google-Read-Aloud|semrush/i;
+
 export function isBot() {
   try {
-    var ua = navigator.userAgent || "";
-    var bots = new RegExp(
-      [
-        /bot/,
-        /spider/,
-        /crawl/,
-        /mediapartners/,
-        /Google-Read-Aloud/,
-        /semrush/
-      ]
-        .map((r) => r.source)
-        .join("|"),
-      "i"
-    );
-    return bots.test(ua);
+    return BOT_REGEX.test(navigator.userAgent || "");
   } catch (e) {
     return false;
   }
@@ -81,23 +69,36 @@ export function getSessionStorage(key) {
   var value;
   var globalValue = zarGlobal[key];
   if (supportsSessionStorage) {
-    value = sessionStorage.getItem(key);
-    if (!value && globalValue) {
+    try {
+      value = sessionStorage.getItem(key);
+      if (!value && globalValue) {
+        value = globalValue;
+        // Restore session storage
+        sessionStorage.setItem(key, value);
+      }
+    } catch (e) {
       value = globalValue;
-      // Restore session storage
-      sessionStorage.setItem(key, value);
     }
   } else {
     value = globalValue;
   }
-  return value ? JSON.parse(value) : undefined;
+  if (!value) return undefined;
+  try {
+    return JSON.parse(value);
+  } catch (e) {
+    return undefined;
+  }
 }
 
 export function setSessionStorage(key, value) {
   // Set both SS (if supported) and global
   var value_str = JSON.stringify(value);
   if (supportsSessionStorage) {
-    sessionStorage.setItem(key, value_str);
+    try {
+      sessionStorage.setItem(key, value_str);
+    } catch (e) {
+      // Fall back to in-memory storage (e.g. QuotaExceededError)
+    }
   }
   zarGlobal[key] = value_str;
 }
@@ -105,16 +106,21 @@ export function setSessionStorage(key, value) {
 export function removeSessionStorage(key) {
   // Remove both SS (if supported) and global
   if (supportsSessionStorage) {
-    sessionStorage.removeItem(key);
+    try {
+      sessionStorage.removeItem(key);
+    } catch (e) {
+      // Ignore storage removal errors
+    }
   }
   delete zarGlobal[key];
 }
 
-function makeRequest({ method, url, data, json = true }) {
+function makeRequest({ method, url, data, json = true, timeout = 10000 }) {
   return new Promise(function (resolve, reject) {
     var xhr = new XMLHttpRequest();
     xhr.open(method, url);
     xhr.withCredentials = true;
+    xhr.timeout = timeout;
 
     if (json) {
       xhr.setRequestHeader("Accept", "application/json");
@@ -124,7 +130,15 @@ function makeRequest({ method, url, data, json = true }) {
     xhr.onload = function () {
       if (this.status >= 200 && this.status < 300) {
         if (json) {
-          resolve(JSON.parse(xhr.response));
+          if (!xhr.response) {
+            resolve(null);
+            return;
+          }
+          try {
+            resolve(JSON.parse(xhr.response));
+          } catch (e) {
+            reject({ status: this.status, message: "Invalid JSON" });
+          }
         } else {
           resolve(xhr.response);
         }
@@ -141,6 +155,12 @@ function makeRequest({ method, url, data, json = true }) {
         message: "Network Error"
       });
     };
+    xhr.ontimeout = function () {
+      reject({
+        status: 0,
+        message: "Timeout"
+      });
+    };
     if (data) {
       xhr.send(data);
     } else {
@@ -150,14 +170,15 @@ function makeRequest({ method, url, data, json = true }) {
 }
 
 function formatParams(params) {
-  return (
-    "?" +
-    Object.keys(params)
-      .map(function (key) {
-        return key + "=" + encodeURIComponent(params[key]);
-      })
-      .join("&")
-  );
+  var query = Object.keys(params)
+    .filter(function (key) {
+      return params[key] !== null && params[key] !== undefined;
+    })
+    .map(function (key) {
+      return key + "=" + encodeURIComponent(params[key]);
+    })
+    .join("&");
+  return query ? "?" + query : "";
 }
 
 async function postBeacon({ url, data }) {

@@ -1,3 +1,4 @@
+import json
 from typing import List, Union
 
 from pydantic import AnyHttpUrl, field_validator
@@ -58,11 +59,26 @@ class Settings(BaseSettings):
 
     @field_validator("BING_SOURCE_IDS", mode="before")
     @classmethod
-    def assemble_bing_source_ids(cls, v: Union[str, List[str]]):
+    def assemble_bing_source_ids(cls, v: Union[str, int, List[str], None]):
+        if v is None:
+            return None
         if isinstance(v, list):
-            return v
-        elif not str(v).startswith("["):
-            return [i.strip() for i in str(v).split(",")]
+            items = [str(i).strip() for i in v if str(i).strip()]
+            return items or None
+        if isinstance(v, str):
+            raw = v.strip()
+            if not raw:
+                return None
+            if raw.startswith("["):
+                parsed = json.loads(raw)
+                if not isinstance(parsed, list):
+                    raise ValueError(v)
+                items = [str(i).strip() for i in parsed if str(i).strip()]
+                return items or None
+            items = [i.strip() for i in raw.split(",") if i.strip()]
+            return items or None
+        if isinstance(v, int) and not isinstance(v, bool):
+            return [str(v)]
         raise ValueError(v)
 
     model_config = {"case_sensitive": True}

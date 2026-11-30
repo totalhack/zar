@@ -239,6 +239,30 @@ def _resolve_criteria_targeting(url, qs, loc_physical, loc_interest, source_pref
     return None
 
 
+def _get_geoip_targeting_from_inputs(context, inputs, allow_geoip=True):
+    url, qs, _, _, geoip_mode_val, _ = inputs
+    geoip_mode = _validate_geoip_mode(url, qs, geoip_mode_val, allow_geoip)
+    if not geoip_mode:
+        return None
+    area_codes = get_geoip_area_codes_from_context(context, geoip_mode=geoip_mode)
+    if not area_codes:
+        return None
+    return dict(area_codes=area_codes, source=GEOIP_SOURCE_BY_MODE[geoip_mode])
+
+
+async def _async_get_geoip_targeting_from_inputs(context, inputs, allow_geoip=True):
+    url, qs, _, _, geoip_mode_val, _ = inputs
+    geoip_mode = _validate_geoip_mode(url, qs, geoip_mode_val, allow_geoip)
+    if not geoip_mode:
+        return None
+    area_codes = await async_get_geoip_area_codes_from_context(
+        context, geoip_mode=geoip_mode
+    )
+    if not area_codes:
+        return None
+    return dict(area_codes=area_codes, source=GEOIP_SOURCE_BY_MODE[geoip_mode])
+
+
 def get_targeting_from_context(context, allow_geoip=True):
     """
     Among other things, context should have a "url" attribute within its
@@ -252,19 +276,15 @@ def get_targeting_from_context(context, allow_geoip=True):
     if not inputs:
         return None
 
-    url, qs, loc_physical, loc_interest, geoip_mode_val, source_prefix = inputs
-    if not loc_physical and not loc_interest:
-        geoip_mode = _validate_geoip_mode(url, qs, geoip_mode_val, allow_geoip)
-        if not geoip_mode:
-            return None
-        area_codes = get_geoip_area_codes_from_context(context, geoip_mode=geoip_mode)
-        if not area_codes:
-            return None
-        return dict(area_codes=area_codes, source=GEOIP_SOURCE_BY_MODE[geoip_mode])
+    url, qs, loc_physical, loc_interest, _, source_prefix = inputs
+    if loc_physical or loc_interest:
+        criteria_targeting = _resolve_criteria_targeting(
+            url, qs, loc_physical, loc_interest, source_prefix
+        )
+        if criteria_targeting:
+            return criteria_targeting
 
-    return _resolve_criteria_targeting(
-        url, qs, loc_physical, loc_interest, source_prefix
-    )
+    return _get_geoip_targeting_from_inputs(context, inputs, allow_geoip=allow_geoip)
 
 
 async def async_get_targeting_from_context(context, allow_geoip=True):
@@ -272,20 +292,16 @@ async def async_get_targeting_from_context(context, allow_geoip=True):
     if not inputs:
         return None
 
-    url, qs, loc_physical, loc_interest, geoip_mode_val, source_prefix = inputs
-    if not loc_physical and not loc_interest:
-        geoip_mode = _validate_geoip_mode(url, qs, geoip_mode_val, allow_geoip)
-        if not geoip_mode:
-            return None
-        area_codes = await async_get_geoip_area_codes_from_context(
-            context, geoip_mode=geoip_mode
+    url, qs, loc_physical, loc_interest, _, source_prefix = inputs
+    if loc_physical or loc_interest:
+        criteria_targeting = _resolve_criteria_targeting(
+            url, qs, loc_physical, loc_interest, source_prefix
         )
-        if not area_codes:
-            return None
-        return dict(area_codes=area_codes, source=GEOIP_SOURCE_BY_MODE[geoip_mode])
+        if criteria_targeting:
+            return criteria_targeting
 
-    return _resolve_criteria_targeting(
-        url, qs, loc_physical, loc_interest, source_prefix
+    return await _async_get_geoip_targeting_from_inputs(
+        context, inputs, allow_geoip=allow_geoip
     )
 
 
@@ -420,9 +436,16 @@ def _finalize_target_area_codes(
 
 
 def _get_pre_geoip_targeting(pool_api, pool_id, context):
-    context_targeting = get_targeting_from_context(context, allow_geoip=False)
-    sid_targeting = None
+    inputs = _extract_url_targeting_inputs(context)
+    context_targeting = None
+    if inputs:
+        url, qs, loc_physical, loc_interest, _, source_prefix = inputs
+        if loc_physical or loc_interest:
+            context_targeting = _resolve_criteria_targeting(
+                url, qs, loc_physical, loc_interest, source_prefix
+            )
 
+    sid_targeting = None
     if not context_targeting:
         sid_targeting = get_sid_pool_targeting(pool_api, pool_id, context.get("sid"))
         if sid_targeting:
@@ -430,17 +453,19 @@ def _get_pre_geoip_targeting(pool_api, pool_id, context):
             if isinstance(latest_context, dict):
                 latest_context["area_code_source"] = "sid_cache"
 
-    return context_targeting, sid_targeting
+    return context_targeting, sid_targeting, inputs
 
 
 def get_target_area_codes(pool_api, pool_id, context, number=None):
-    context_targeting, sid_targeting = _get_pre_geoip_targeting(
+    context_targeting, sid_targeting, inputs = _get_pre_geoip_targeting(
         pool_api, pool_id, context
     )
     geoip_targeting = None
 
-    if not context_targeting and not sid_targeting:
-        geoip_targeting = get_targeting_from_context(context, allow_geoip=True)
+    if not context_targeting and not sid_targeting and inputs:
+        geoip_targeting = _get_geoip_targeting_from_inputs(
+            context, inputs, allow_geoip=True
+        )
         if (
             geoip_targeting
             and geoip_targeting.get("source") not in GEOIP_TARGETING_SOURCES
@@ -453,14 +478,14 @@ def get_target_area_codes(pool_api, pool_id, context, number=None):
 
 
 async def async_get_target_area_codes(pool_api, pool_id, context, number=None):
-    context_targeting, sid_targeting = _get_pre_geoip_targeting(
+    context_targeting, sid_targeting, inputs = _get_pre_geoip_targeting(
         pool_api, pool_id, context
     )
     geoip_targeting = None
 
-    if not context_targeting and not sid_targeting:
-        geoip_targeting = await async_get_targeting_from_context(
-            context, allow_geoip=True
+    if not context_targeting and not sid_targeting and inputs:
+        geoip_targeting = await _async_get_geoip_targeting_from_inputs(
+            context, inputs, allow_geoip=True
         )
         if (
             geoip_targeting
@@ -579,7 +604,8 @@ async def async_get_pool_number(pool_api, pool_id, context, number=None, request
             pool_api, pool_id, context, number=number
         )
 
-    return _lease_pool_number_with_targets(
+    return await run_in_threadpool(
+        _lease_pool_number_with_targets,
         pool_api,
         pool_id,
         context,
@@ -622,7 +648,7 @@ def _prepare_pool_request(zar, props, cookie, headers, request):
                 f"Could not parse pool cookie: {cookie}: {str(e)}", request=request
             )
     else:
-        parsed = urlparse(props["url"])
+        parsed = urlparse(props.get("url") or "")
         qs = parse_qs(parsed.query)
         pl = qs.get("pl", None)
         if pl and str(pl[0]) == "1":
@@ -635,13 +661,12 @@ def _prepare_pool_request(zar, props, cookie, headers, request):
     vid, sid, _ = get_zar_ids(zar)
     pool_number = None
 
-    if pool_sesh and str(pool_id) in pool_sesh["numbers"]:
+    if pool_sesh and str(pool_id) in (pool_sesh.get("numbers") or {}):
         sesh_result = pool_sesh["numbers"][str(pool_id)]
-        if sesh_result["status"] != NumberPoolResponseStatus.SUCCESS:
+        if sesh_result.get("status") != NumberPoolResponseStatus.SUCCESS:
             warn(f"Ignoring cached unsuccessful pool result: {sesh_result}")
             pool_sesh["numbers"].pop(str(pool_id), None)
-
-        if sesh_result["number"]:
+        elif sesh_result.get("number"):
             pool_number = sesh_result["number"]
 
     request_context = get_pool_context(
@@ -956,8 +981,39 @@ def number_pool(
         pool_api, pool_id, request_context, number=number, request=request
     )
 
+    pool_sesh = None
+    if _zar_pool:
+        try:
+            pool_sesh = json.loads(_zar_pool)
+        except Exception as e:
+            rb_warning(
+                f"Could not parse pool cookie: {_zar_pool}: {str(e)}", request=request
+            )
+    if not isinstance(pool_sesh, dict):
+        pool_sesh = dict(enabled=True, numbers={})
+    pool_sesh.setdefault("enabled", True)
+    numbers = pool_sesh.setdefault("numbers", {})
+    pool_id_key = str(pool_id)
+
+    should_update_cookie = False
     if not renew:
-        pool_sesh = dict(enabled=True, numbers={pool_id: res})
+        if res["status"] == NumberPoolResponseStatus.SUCCESS:
+            numbers[pool_id_key] = dict(res)
+            should_update_cookie = True
+        elif pool_id_key in numbers:
+            numbers.pop(pool_id_key, None)
+            should_update_cookie = True
+    else:
+        existing_entry = numbers.get(pool_id_key) or {}
+        if res["status"] == NumberPoolResponseStatus.SUCCESS:
+            if existing_entry.get("number") != res.get("number"):
+                numbers[pool_id_key] = dict(res)
+                should_update_cookie = True
+        elif pool_id_key in numbers:
+            numbers.pop(pool_id_key, None)
+            should_update_cookie = True
+
+    if should_update_cookie:
         max_age = body["properties"].get("pool_max_age", POOL_COOKIE_MAX_AGE)
         set_pool_cookie(response, pool_sesh, headers, max_age=max_age)
 
@@ -1004,14 +1060,33 @@ def update_number(
             msg=NumberPoolResponseMessages.NO_SID,
         )
 
+    global pool_api
+    if not pool_api:
+        res = dict(
+            status=NumberPoolResponseStatus.ERROR,
+            number=None,
+            msg=NumberPoolResponseMessages.POOL_UNAVAILABLE,
+        )
+        rb_warning(res, request=request)
+        return res
+
     pool_id = body["pool_id"]
     number = body["number"]
     context = body["context"]
     origRef = zar["sid"].get("origReferrer", None)
     request_context = get_pool_context(vid, sid, origRef, context, headers)
 
-    global pool_api
-    res = pool_api.update_number(pool_id, number, request_context, merge=True)
+    try:
+        res = pool_api.update_number(pool_id, number, request_context, merge=True)
+    except NumberPoolUnavailable as e:
+        rb_warning(
+            f"NumberPoolUnavailable: pool ID {pool_id}: {str(e)}", request=request
+        )
+        return dict(
+            status=NumberPoolResponseStatus.ERROR,
+            number=None,
+            msg=NumberPoolResponseMessages.POOL_UNAVAILABLE,
+        )
 
     info(f"took: {time.time() - start:0.3f}s, {pool_id} / {number}")
     # NOTE: this is inconsistent with other endpoints that return results in the msg
@@ -1158,7 +1233,7 @@ def set_static_number_contexts(
     return dict(status=NumberPoolResponseStatus.SUCCESS, msg=None)
 
 
-async def save_call_enrichment(conn, call_id, call_from, call_to, from_zip, enrichment):
+async def save_call_enrichment(call_id, call_from, call_to, from_zip, enrichment):
     trestle_data = enrichment.get("data")
     values = dict(
         call_id=call_id,
@@ -1186,7 +1261,8 @@ async def save_call_enrichment(conn, call_id, call_from, call_to, from_zip, enri
         updated_at=func.now(),
     )
     try:
-        await conn.execute(query=stmt)
+        async with database.connection() as conn:
+            await conn.execute(query=stmt)
     except Exception as e:
         warn(f"Failed to save call enrichment for {call_id}: {str(e)}")
 
@@ -1200,7 +1276,6 @@ async def add_trestle_enrichment(
     from_zip,
     user_area_code,
     cache_conn,
-    conn,
 ):
     if not settings.TRESTLE_API_KEY:
         return user_ctx
@@ -1238,7 +1313,7 @@ async def add_trestle_enrichment(
             from_cache=False,
         )
 
-    await save_call_enrichment(conn, call_id, call_from, call_to, from_zip, enrichment)
+    await save_call_enrichment(call_id, call_from, call_to, from_zip, enrichment)
 
     trestle_data = enrichment.get("data")
     trestle_zip = enrichment.get("trusted_zip")
@@ -1253,11 +1328,21 @@ async def add_trestle_enrichment(
     return user_ctx
 
 
+def _normalize_call_number(number):
+    if not number:
+        return number
+    digits = "".join(ch for ch in str(number) if ch.isdigit())
+    if not digits:
+        return str(number).strip()
+    if len(digits) == 11 and digits.startswith("1"):
+        return digits[1:]
+    return digits
+
+
 @router.post("/track_call", response_model=Dict[str, Any])
 async def track_call(
     body: TrackCallRequestBody,
     request: Request,
-    conn=Depends(deps.get_conn),
 ) -> Dict[str, Any]:
     body = dict(body)
     key = body.get("key", None)
@@ -1275,8 +1360,8 @@ async def track_call(
         rb_warning(res, request=request)
         return res
 
-    call_to = body["call_to"].lstrip("+1")
-    call_from = body["call_from"].lstrip("+1")
+    call_to = _normalize_call_number(body["call_to"])
+    call_from = _normalize_call_number(body["call_from"])
     user_area_code = call_from[:3]
 
     pool_ctx = pool_api.get_pool_number_context(call_to)
@@ -1317,7 +1402,6 @@ async def track_call(
                 body.get("from_zip"),
                 user_area_code,
                 pool_api.conn,
-                conn,
             )
             if user_ctx:
                 ctx["user_context"] = user_ctx
@@ -1331,6 +1415,9 @@ async def track_call(
         # context from this user calling this number before.
         ctx = route_ctx
         from_route_cache = True
+        pool_id = route_ctx.get("pool_id")
+        if pool_id is not None and route_ctx.get("request_context"):
+            sid = pool_api._get_session_id(pool_id, route_ctx["request_context"])
     elif pool_ctx and not route_ctx:
         ctx = pool_ctx
         pool_id = pool_ctx["pool_id"]
@@ -1376,7 +1463,6 @@ async def track_call(
                 body.get("from_zip"),
                 user_area_code,
                 pool_api.conn,
-                conn,
             )
             ctx["user_context"] = user_ctx
             res = dict(status=NumberPoolResponseStatus.SUCCESS, msg=ctx)
@@ -1416,7 +1502,6 @@ async def track_call(
         body.get("from_zip"),
         user_area_code,
         pool_api.conn,
-        conn,
     )
 
     if sid:
@@ -1458,7 +1543,8 @@ async def track_call(
     )
 
     try:
-        await conn.execute(query=insert_stmt)
+        async with database.connection() as conn:
+            await conn.execute(query=insert_stmt)
     except Exception as e:
         rb_error(f"Failed to save TrackCall record: {str(e)}", request=request)
         return dict(
@@ -1481,7 +1567,14 @@ def refresh_number_pool_conn(request: Request, key: str = None) -> Dict[str, Any
             status=NumberPoolResponseStatus.ERROR,
             msg=NumberPoolResponseMessages.POOL_UNAVAILABLE,
         )
-    pool_api.refresh_conn()
+    try:
+        pool_api.refresh_conn()
+    except NumberPoolUnavailable as e:
+        rb_warning(f"NumberPoolUnavailable: {str(e)}", request=request)
+        return dict(
+            status=NumberPoolResponseStatus.ERROR,
+            msg=NumberPoolResponseMessages.POOL_UNAVAILABLE,
+        )
     return dict(status=NumberPoolResponseStatus.SUCCESS, msg=None)
 
 
@@ -1514,7 +1607,16 @@ def reset_pool(
             status=NumberPoolResponseStatus.ERROR,
             msg=NumberPoolResponseMessages.POOL_UNAVAILABLE,
         )
-    pool_api._reset_pool(pool_id, preserve=preserve)
+    try:
+        pool_api.reset_pool(pool_id, preserve=preserve)
+    except NumberPoolUnavailable as e:
+        rb_warning(
+            f"NumberPoolUnavailable: pool ID {pool_id}: {str(e)}", request=request
+        )
+        return dict(
+            status=NumberPoolResponseStatus.ERROR,
+            msg=NumberPoolResponseMessages.POOL_UNAVAILABLE,
+        )
     return dict(status=NumberPoolResponseStatus.SUCCESS, msg=None)
 
 

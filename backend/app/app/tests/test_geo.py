@@ -609,3 +609,112 @@ def test_live_geoip_db_endpoint_page_uses_gip_two(client):
 
     latest_context = number_ctx.get("request_context", {}).get("latest_context", {})
     assert latest_context.get("area_code_source") == "geoip_db"
+
+
+def test_criteria_miss_falls_back_to_geoip_when_gip_is_set(monkeypatch):
+    monkeypatch.setattr(settings, "SESSION_SOURCE_PARAM", None)
+    monkeypatch.setattr(zar_endpoints, "CRITERIA_AREA_CODES", {"9002212": {"area_codes": ["401"], "state": "RI"}})
+    monkeypatch.setattr(settings, "CRITERIA_AREA_CODES_PATH", "configured")
+
+    geoip_calls = []
+
+    def fake_geoip(ip):
+        geoip_calls.append(ip)
+        return ["617"]
+
+    monkeypatch.setattr(zar_endpoints, "geoip_area_codes_from_ip", fake_geoip)
+
+    # Unknown criteria ID + gip=1 falls back to GeoIP
+    miss_ctx = {
+        "ip": "8.8.8.8",
+        "latest_context": {"url": "http://localhost:8080/one?pl=1&loc_physical_ms=UNKNOWN&gip=1"},
+    }
+    assert zar_endpoints.get_targeting_from_context(miss_ctx) == {
+        "area_codes": ["617"],
+        "source": "geoip",
+    }
+    assert asyncio.run(zar_endpoints.async_get_targeting_from_context(copy.deepcopy(miss_ctx))) == {
+        "area_codes": ["617"],
+        "source": "geoip",
+    }
+    assert len(geoip_calls) == 2
+
+    # Valid criteria ID + gip=1 uses criteria and does NOT call GeoIP
+    hit_ctx = {
+        "ip": "8.8.8.8",
+        "latest_context": {"url": "http://localhost:8080/one?pl=1&loc_physical_ms=9002212&gip=1"},
+    }
+    assert zar_endpoints.get_targeting_from_context(hit_ctx) == {
+        "area_codes": ["401"],
+        "source": "criteria",
+    }
+    assert asyncio.run(zar_endpoints.async_get_targeting_from_context(copy.deepcopy(hit_ctx))) == {
+        "area_codes": ["401"],
+        "source": "criteria",
+    }
+    assert len(geoip_calls) == 2
+
+
+def test_rank_area_codes_for_us_geoip_excludes_non_us_area_codes():
+    # Near Buffalo, NY / Toronto, ON border with no subdivision specified
+    area_codes = geo_module._rank_area_codes_for_geoip_location("US", None, 43.25, -79.2)
+    assert area_codes
+    for area_code in area_codes:
+        region = geo_module._get_area_code_region_code(geo_module.AREA_CODES[area_code])
+        assert region in geo_module.US_STATE_CODES
+
+    # Verify fixed coordinate signs for Guam, Saipan, and American Samoa
+    assert float(geo_module.AREA_CODES["670"]["Longitude"]) > 0
+    assert float(geo_module.AREA_CODES["671"]["Longitude"]) > 0
+    assert float(geo_module.AREA_CODES["684"]["Latitude"]) < 0
+
+
+def test_geoip_db_area_codes_from_ip_caches_results_and_skips_transient_errors(
+    monkeypatch,
+):
+    fake_response = SimpleNamespace(
+        country=SimpleNamespace(iso_code="US"),
+        subdivisions=SimpleNamespace(most_specific=SimpleNamespace(iso_code="RI")),
+        location=SimpleNamespace(latitude=41.82, longitude=-71.41),
+    )
+    fake_reader = FakeGeoIPClient(response=fake_response)
+    monkeypatch.setattr(geo_module, "get_maxmind_geoip_db_reader", lambda: fake_reader)
+    monkeypatch.setattr(
+        geo_module,
+        "_rank_area_codes_for_geoip_location",
+        lambda country, subdivision, lat, lon: ["401", "339"],
+    )
+
+    first = geo_module.geoip_db_area_codes_from_ip("8.8.4.4")
+    first.append("999")  # Mutating returned list must not corrupt cache
+    second = geo_module.geoip_db_area_codes_from_ip("8.8.4.4")
+
+    assert second == ["401", "339"]
+    assert fake_reader.calls == 1
+
+    # Transient runtime errors should NOT be cached
+    error_reader = FakeGeoIPClient(error=RuntimeError("transient io error"))
+    monkeypatch.setattr(geo_module, "get_maxmind_geoip_db_reader", lambda: error_reader)
+    assert geo_module.geoip_db_area_codes_from_ip("8.8.4.4") is None
+    assert geo_module.geoip_db_area_codes_from_ip("8.8.4.4") is None
+    assert error_reader.calls == 2
+
+
+def test_postal_code_lat_lon_cache_avoids_repeat_pgeocode_lookups(monkeypatch):
+    calls = []
+
+    def fake_query(zip_code):
+        calls.append(zip_code)
+        return SimpleNamespace(latitude=41.82, longitude=-71.41)
+
+    geo_module._get_postal_code_lat_lon.cache_clear()
+    monkeypatch.setattr(geo_module.nomi, "query_postal_code", fake_query)
+
+    try:
+        dist1 = geo_module.zip_to_area_code_distance("02903", "401")
+        dist2 = geo_module.zip_to_area_code_distance("02903", "401")
+        assert dist1 == dist2 == 0.0
+        assert calls == ["02903"]
+    finally:
+        geo_module._get_postal_code_lat_lon.cache_clear()
+

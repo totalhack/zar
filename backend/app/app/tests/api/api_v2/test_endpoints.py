@@ -115,8 +115,7 @@ def clear_sid_user_context(user_id):
 def clear_sid_pool_number_mapping(pool_id, sid):
     if not zar_endpoints.pool_api:
         return
-    key = zar_endpoints.pool_api._get_session_number_hash_name(pool_id)
-    zar_endpoints.pool_api.conn.hdel(key, sid)
+    zar_endpoints.pool_api._remove_session_number(pool_id, sid)
 
 
 def test_endpoint_page_v2(client: TestClient):
@@ -1269,3 +1268,253 @@ def test_endpoint_number_pool_renew_returns_sid_ctx(client: TestClient) -> None:
     assert "sid_ctx" in renew_data, "sid_ctx should be present in renewal response"
     assert renew_data["sid_ctx"].get("last_called_number") == number
     assert renew_data["sid_ctx"].get("last_called_time") is not None
+
+
+def test_endpoint_update_number_handles_pool_unavailable(
+    client: TestClient, monkeypatch
+) -> None:
+    page(client)
+    req = copy.deepcopy(SAMPLE_NUMBER_POOL_REQUEST)
+    req["number"] = "5551234567"
+
+    monkeypatch.setattr(zar_endpoints, "pool_api", None)
+    resp = client.post(f"{settings.API_V2_STR}/update_number", json=req)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == NumberPoolResponseStatus.ERROR
+    assert resp.json()["msg"] == "pool unavailable"
+
+
+def test_endpoint_number_pool_preserves_other_pools_in_cookie_and_updates_on_change(
+    client: TestClient,
+) -> None:
+    from urllib.parse import unquote
+
+    reset_pool(client, pool_id=1)
+    reset_pool(client, pool_id=2)
+    client.cookies.clear()
+
+    clean_page_req = copy.deepcopy(SAMPLE_PAGE_REQUEST)
+    clean_page_req["properties"]["pool_id"] = None
+    clean_page_req["properties"]["url"] = "http://localhost:8080/one?s=1"
+    _, page_data = page(client, req=clean_page_req)
+    sid = page_data["sid"]
+
+    req1 = copy.deepcopy(SAMPLE_NUMBER_POOL_REQUEST)
+    req1["pool_id"] = 1
+    resp1 = client.post(f"{settings.API_V2_STR}/number_pool", json=req1)
+    assert resp1.status_code == 200
+    num1 = resp1.json()["number"]
+
+    req2 = copy.deepcopy(SAMPLE_NUMBER_POOL_REQUEST)
+    req2["pool_id"] = 2
+    resp2 = client.post(f"{settings.API_V2_STR}/number_pool", json=req2)
+    assert resp2.status_code == 200
+    num2 = resp2.json()["number"]
+
+    cookie_data = json.loads(unquote(resp2.cookies.get("_zar_pool")))
+    assert cookie_data["numbers"]["1"]["number"] == num1
+    assert cookie_data["numbers"]["2"]["number"] == num2
+
+    # Simulate renewal returning a replacement number: cookie should update
+    other_num = next(
+        n for n in zar_endpoints.pool_api._get_pool_numbers(1) if n != num1
+    )
+    renew_req = copy.deepcopy(SAMPLE_NUMBER_POOL_REQUEST)
+    renew_req["pool_id"] = 1
+    renew_req["number"] = other_num
+    # Overwrite session mapping so renewal leases a fresh number different from other_num
+    zar_endpoints.pool_api._remove_session_number(1, sid)
+    zar_endpoints.pool_api.set_number_context(
+        other_num,
+        {
+            "pool_id": 1,
+            "leased_at": time.time(),
+            "renewed_at": time.time(),
+            "request_context": {"sid": "other-session"},
+        },
+    )
+    zar_endpoints.pool_api.conn.srem(
+        zar_endpoints.pool_api._get_free_pool_name(1), other_num
+    )
+    zar_endpoints.pool_api.conn.zadd(
+        zar_endpoints.pool_api._get_taken_pool_name(1), {other_num: str(time.time())}
+    )
+    resp_renew = client.post(f"{settings.API_V2_STR}/number_pool", json=renew_req)
+    assert resp_renew.status_code == 200
+    new_num = resp_renew.json()["number"]
+    assert new_num and new_num != other_num
+    updated_cookie = json.loads(unquote(resp_renew.cookies.get("_zar_pool")))
+    assert updated_cookie["numbers"]["1"]["number"] == new_num
+    assert updated_cookie["numbers"]["2"]["number"] == num2
+
+
+def test_endpoint_track_call_not_found_skips_db_connection(
+    client: TestClient, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        zar_endpoints.database, "connection", lambda: FailOnEnterConnection()
+    )
+    req = {
+        **SAMPLE_TRACK_CALL_REQUEST,
+        "call_to": "9990001111",
+        "call_from": "9990002222",
+    }
+    resp = client.post(f"{settings.API_V2_STR}/track_call", json=req)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == NumberPoolResponseStatus.ERROR
+
+
+def test_bing_source_ids_validator_and_cookie_domains() -> None:
+    from app.core.config import Settings
+    from app.utils import zar_cookie_params
+
+    assert Settings.assemble_bing_source_ids("4,43") == ["4", "43"]
+    assert Settings.assemble_bing_source_ids("4") == ["4"]
+    assert Settings.assemble_bing_source_ids(4) == ["4"]
+    assert Settings.assemble_bing_source_ids('["4", "43"]') == ["4", "43"]
+    assert Settings.assemble_bing_source_ids("") is None
+    assert Settings.assemble_bing_source_ids(None) is None
+
+    for host in ("127.0.0.1:8000", "[::1]:8000", "localhost:3000", "testserver"):
+        params = zar_cookie_params("k", "v", {"origin": None, "host": host}, max_age=60)
+        assert params["domain"] is None
+
+    uk = zar_cookie_params(
+        "k", "v", {"origin": "https://app.example.co.uk", "host": None}, max_age=60
+    )
+    assert uk["domain"] == "example.co.uk"
+
+    com = zar_cookie_params(
+        "k", "v", {"origin": "https://sub.example.com:8443", "host": None}, max_age=60
+    )
+    assert com["domain"] == "example.com"
+
+    wf = zar_cookie_params(
+        "k", "v", {"origin": "https://mysite.webflow.io", "host": None}, max_age=60
+    )
+    assert wf["domain"] == "mysite.webflow.io"
+
+
+def test_endpoint_track_call_route_cache_fallback_updates_sid_context(
+    client: TestClient,
+) -> None:
+    reset_pool(client)
+    client.cookies.clear()
+
+    _, data = page_with_pool(client)
+    number = data["pool_data"]["number"]
+    sid = data["sid"]
+    caller = "4015550177"
+
+    clear_cached_route_context(caller, number)
+    clear_sid_user_context(sid)
+
+    # First call populates route cache
+    first_req = {
+        **SAMPLE_TRACK_CALL_REQUEST,
+        "call_id": "route-fallback-sid-1",
+        "call_from": f"+1 ({caller[:3]}) {caller[3:6]}-{caller[6:]}",
+        "call_to": f"+1-{number[:3]}-{number[3:6]}-{number[6:]}",
+    }
+    resp1 = client.post(f"{settings.API_V2_STR}/track_call", json=first_req)
+    assert resp1.status_code == 200, resp1.text
+    assert resp1.json()["status"] == NumberPoolResponseStatus.SUCCESS
+
+    # Remove active pool number context and sid context, leaving only route_ctx
+    zar_endpoints.pool_api.conn.delete(number)
+    clear_sid_user_context(sid)
+
+    second_req = {
+        **SAMPLE_TRACK_CALL_REQUEST,
+        "call_id": "route-fallback-sid-2",
+        "call_from": caller,
+        "call_to": number,
+    }
+    resp2 = client.post(f"{settings.API_V2_STR}/track_call", json=second_req)
+    assert resp2.status_code == 200, resp2.text
+    assert resp2.json()["status"] == NumberPoolResponseStatus.SUCCESS
+
+    sid_ctx = zar_endpoints.pool_api.get_user_context("sid", sid)
+    assert sid_ctx and sid_ctx.get("last_called_number") == number
+    assert sid_ctx.get("last_called_time") is not None
+
+    clear_cached_route_context(caller, number)
+    clear_sid_user_context(sid)
+
+
+def test_normalize_call_number_and_malformed_zar_inputs() -> None:
+    from app.utils import get_zar_dict, get_zar_ids
+
+    assert zar_endpoints._normalize_call_number("+14015551234") == "4015551234"
+    assert zar_endpoints._normalize_call_number("+1 (401) 555-1234") == "4015551234"
+    assert zar_endpoints._normalize_call_number("1234567890") == "1234567890"
+    assert zar_endpoints._normalize_call_number("anonymous") == "anonymous"
+
+    # Malformed / missing vid & null fields should not crash
+    zar_dict = get_zar_dict({}, {"referer": None}, create=False)
+    assert get_zar_ids(zar_dict) == (None, None, None)
+    assert get_zar_ids({"vid": None, "sid": None, "cid": None}) == (None, None, None)
+
+    # _prepare_pool_request handles missing url and failed cached entry with number
+    headers = {"host": "localhost", "origin": None, "ip": None, "user_agent": None, "referer": None}
+    assert (
+        zar_endpoints._prepare_pool_request(
+            {"sid": {"id": "s1"}},
+            {"pool_id": 1},
+            None,
+            headers,
+            None,
+        )
+        is None
+    )
+    failed_cookie = json.dumps(
+        {
+            "enabled": True,
+            "numbers": {
+                "1": {"status": "error", "number": "5551112222", "msg": "expired"}
+            },
+        }
+    )
+    prepared = zar_endpoints._prepare_pool_request(
+        {"vid": {"id": "v1"}, "sid": {"id": "s1", "origReferrer": ""}},
+        {"pool_id": 1},
+        failed_cookie,
+        headers,
+        None,
+    )
+    assert prepared is not None
+    _, _, _, pool_number, _ = prepared
+    assert pool_number is None
+
+
+def test_async_get_pool_number_offloads_lease_to_threadpool(monkeypatch) -> None:
+    import asyncio
+    import threading
+
+    main_thread_id = threading.get_ident()
+    lease_thread_ids = []
+
+    class FakePoolAPI:
+        def is_area_code_pool(self, pool_id):
+            return False
+
+        def lease_number(self, *args, **kwargs):
+            lease_thread_ids.append(threading.get_ident())
+            return "4015550199"
+
+    res = asyncio.run(
+        zar_endpoints.async_get_pool_number(
+            FakePoolAPI(), 1, {"sid": "s1"}, number=None, request=None
+        )
+    )
+    assert res == {
+        "status": NumberPoolResponseStatus.SUCCESS,
+        "number": "4015550199",
+        "msg": None,
+        "pool_id": 1,
+    }
+    assert len(lease_thread_ids) == 1
+    assert lease_thread_ids[0] != main_thread_id
+
+
+

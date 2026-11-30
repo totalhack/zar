@@ -1,5 +1,6 @@
 import json
 import re
+import threading
 import time
 
 import requests
@@ -17,6 +18,17 @@ TRESTLE_AREA_CODE_DISTANCE_LIMIT_MILES = 25
 TRESTLE_AREA_CODE_ONLY_DISTANCE_LIMIT_MILES = 25
 
 _CACHE_MISS = object()
+_DEFAULT_REQUESTS_GET = requests.get
+_TRESTLE_SESSION_LOCAL = threading.local()
+
+
+def _get_trestle_session():
+    session = getattr(_TRESTLE_SESSION_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        _TRESTLE_SESSION_LOCAL.session = session
+    return session
+
 
 TRESTLE_BELONGS_TO_KEYS = {
     "age_range",
@@ -129,7 +141,12 @@ def get_trestle_lookup(phone_number, api_key, cache_conn=None):
         )
 
     try:
-        response = requests.get(
+        http_get = (
+            _get_trestle_session().get
+            if requests.get is _DEFAULT_REQUESTS_GET
+            else requests.get
+        )
+        response = http_get(
             TRESTLE_API_URL,
             headers={"x-api-key": api_key},
             params={"phone": phone_number, "phone.country_hint": "US"},

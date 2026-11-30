@@ -16,7 +16,7 @@ import {
 var VID_KEY = "__zar_vid";
 var NUMBER_POOL_SUCCESS = "success";
 var NUMBER_POOL_ERROR = "error";
-var NUMBER_POOL_RENEWAL_INTERVAL_MS = 30 * 1000;
+var NUMBER_POOL_RENEWAL_INTERVAL_MS = 20 * 1000;
 var NUMBER_POOL_RENEWAL_MIN_TIME_MS = 10 * 1000;
 // Persist last known merged pool context so renewals still include it.
 var POOL_LAST_CTX_KEY = "__zar_pool_last_ctx";
@@ -26,6 +26,9 @@ var MAX_GET_NUMBER_FAILURES = 3;
 var poolIntervals = {};
 var lastRenewalAttemptMs = {};
 var stopAllRenewals = false;
+var visibilityHandler = null;
+var pageshowHandler = null;
+var PHONE_REGEX = /\+?\(?\d*\)? ?\(?\d+\)?\d*([\s./-]?\d{2,})+/;
 
 window.zarPoolData = window.zarPoolData || null;
 window.zarPoolDLObserverDone = window.zarPoolDLObserverDone || false;
@@ -76,7 +79,7 @@ function initIDs() {
 }
 
 function getDefaultApiUrl() {
-  return window.location.protocol + "://" + window.location.host + "/api/v2";
+  return window.location.protocol + "//" + window.location.host + "/api/v2";
 }
 
 function getIDObj(key) {
@@ -105,17 +108,13 @@ function extractPhoneNumber({ elem }) {
   var numberText = null;
   var number = null;
   var href = null;
-  var regex = new RegExp(
-    "\\+?\\(?\\d*\\)? ?\\(?\\d+\\)?\\d*([\\s./-]?\\d{2,})+",
-    "g"
-  );
 
   if (elem.href && elem.href.startsWith("tel:")) {
     href = elem.href;
   }
   var text = elem.innerText;
   var html = elem.innerHTML;
-  var match = regex.exec(text);
+  var match = PHONE_REGEX.exec(text);
   if (match) {
     numberText = match[0].trim();
     number = numberText
@@ -129,76 +128,79 @@ function extractPhoneNumber({ elem }) {
   return { text, html, numberText, href, number };
 }
 
+function formatOverlayNumber(origNumberText, overlayNum) {
+  var a = overlayNum.slice(2, 5);
+  var b = overlayNum.slice(5, 8);
+  var c = overlayNum.slice(8, 12);
+  if (origNumberText.indexOf("(") > -1) {
+    return (
+      "(" + a + ") " + b + (origNumberText.indexOf("-") > -1 ? "-" : " ") + c
+    );
+  }
+  if (origNumberText.indexOf("-") > -1) return a + "-" + b + "-" + c;
+  if (origNumberText.indexOf(".") > -1) return a + "." + b + "." + c;
+  if (origNumberText.indexOf(" ") > -1) return a + " " + b + " " + c;
+  return overlayNum;
+}
+
 function overlayPhoneNumber({ elems, number, force = false }) {
-  var origNum;
+  var firstOrigNumber = null;
   var overlayNum = number;
   if (!number.startsWith("+1")) {
     overlayNum = "+1" + number; // NOTE: expects 10-digit US numbers
   }
 
   for (var i = 0; i < elems.length; i++) {
-    if (numberOverlayMap.has(elems[i])) {
-      if (force) {
-        origNum = numberOverlayMap.get(elems[i]);
-      } else {
-        dbg("element already in overlay map:", elems[i]);
+    var elem = elems[i];
+    var source;
+    if (numberOverlayMap.has(elem)) {
+      if (!force) {
+        dbg("element already in overlay map:", elem);
         continue;
       }
+      source = numberOverlayMap.get(elem);
+    } else {
+      source = extractPhoneNumber({ elem });
+      numberOverlayMap.set(elem, source);
     }
 
-    var elemNum = extractPhoneNumber({ elem: elems[i] });
-
-    if (!origNum) {
-      origNum = elemNum;
+    if (!firstOrigNumber) {
+      firstOrigNumber = source.number;
     } else if (
       !force &&
-      elemNum.number &&
-      origNum.number &&
-      origNum.number !== elemNum.number
+      source.number &&
+      firstOrigNumber !== source.number
     ) {
       warn(
         "overlaying multiple numbers with a single number",
-        origNum.number,
-        elemNum.number
+        firstOrigNumber,
+        source.number
       );
     }
 
-    dbg("overlaying", overlayNum, "on", elems[i]);
+    dbg("overlaying", overlayNum, "on", elem);
 
-    // Store the original values if this is the first time overlaying
-    if (!numberOverlayMap.has(elems[i])) {
-      numberOverlayMap.set(elems[i], elemNum);
+    if (source.href) {
+      elem.href = "tel:" + overlayNum;
     }
 
-    if (elemNum.href) {
-      elems[i].href = "tel:" + overlayNum;
-    }
-
-    if (elemNum.numberText) {
-      // If there is a phone number present in the text...
-      elems[i].innerHTML = "";
-      if (elemNum.text) {
-        var overlay = overlayNum;
-        if (elemNum.numberText.indexOf("-") > -1) {
-          overlay =
-            overlayNum.slice(2, 5) +
-            "-" +
-            overlayNum.slice(5, 8) +
-            "-" +
-            overlayNum.slice(8, 12);
-        }
-        if (elemNum.html.indexOf("<img") > -1) {
-          var numberHtml = elemNum.html.replace(elemNum.numberText, overlay);
-          elems[i].innerHTML = numberHtml;
-        } else {
-          var numberText = elemNum.text.replace(elemNum.numberText, overlay);
-          elems[i].appendChild(document.createTextNode(numberText));
-        }
+    if (source.numberText) {
+      var overlay = source.text
+        ? formatOverlayNumber(source.numberText, overlayNum)
+        : overlayNum;
+      if (
+        source.html &&
+        source.html.indexOf("<") > -1 &&
+        source.html.indexOf(source.numberText) > -1
+      ) {
+        elem.innerHTML = source.html.replace(source.numberText, overlay);
+      } else if (source.text) {
+        elem.textContent = source.text.replace(source.numberText, overlay);
       } else {
-        elems[i].appendChild(document.createTextNode(overlayNum));
+        elem.textContent = overlay;
       }
     } else {
-      dbg("no number text found:", elems[i]);
+      dbg("no number text found:", elem);
     }
   }
 }
@@ -255,7 +257,8 @@ async function getPoolNumber({
     number: number,
     context: context,
     properties: {
-      zar: getStorage()
+      zar: getStorage(),
+      is_bot: isBot()
     }
   };
   var resp = await httpPost({ url: `${apiUrl}/number_pool`, data: payload });
@@ -339,7 +342,8 @@ async function updateTrackingNumberContext({
     number: number,
     context: context,
     properties: {
-      zar: getStorage()
+      zar: getStorage(),
+      is_bot: isBot()
     }
   };
   var resp = await httpPost({ url: `${apiUrl}/update_number`, data: payload });
@@ -369,6 +373,10 @@ async function renewTrackingPool({
     return { status: NUMBER_POOL_ERROR, msg: "stopped" };
   }
 
+  if (!poolActive()) {
+    return { status: NUMBER_POOL_ERROR, msg: "inactive" };
+  }
+
   const poolId = window.zarPoolData.pool_id;
   const number = window.zarPoolData.number;
 
@@ -390,12 +398,16 @@ async function renewTrackingPool({
   try {
     var resp = await getPoolNumber({ poolId, apiUrl, number, context });
   } catch (e) {
+    lastRenewalAttemptMs[poolId] = last || 0;
     var msg = "error getting number: " + JSON.stringify(e);
     warn(msg);
     getNumberFailureCount++;
     if (getNumberFailureCount >= MAX_GET_NUMBER_FAILURES) {
       warn("max failures, stopping pool");
       stopAllRenewals = true;
+      if (window.zarPoolData) {
+        window.zarPoolData.status = NUMBER_POOL_ERROR;
+      }
       clearPoolIntervals();
       if (overlayElements) {
         revertOverlayNumbers({ elems: overlayElements });
@@ -403,6 +415,8 @@ async function renewTrackingPool({
     }
     return { status: NUMBER_POOL_ERROR, msg };
   }
+
+  resp = resp || { status: NUMBER_POOL_ERROR, msg: "empty response" };
 
   if (resp.status === NUMBER_POOL_SUCCESS && resp.number) {
     getNumberFailureCount = 0;
@@ -425,13 +439,13 @@ async function renewTrackingPool({
       });
     }
   } else {
+    if (window.zarPoolData) {
+      window.zarPoolData.status = NUMBER_POOL_ERROR;
+    }
     if (overlayElements) {
       revertOverlayNumbers({ elems: overlayElements });
     }
-    if (poolIntervals[poolId]) {
-      clearInterval(poolIntervals[poolId]);
-      delete poolIntervals[poolId];
-    }
+    clearPoolInterval(poolId);
   }
 
   if (initCallback) {
@@ -459,6 +473,9 @@ function initPoolDataLayerObserver(apiUrl) {
   var originalPush = window.zarPoolDataLayer.push;
   window.zarPoolDataLayer.push = function (...args) {
     var result = originalPush.apply(this, args);
+    if (!poolActive()) {
+      return result;
+    }
 
     // Persist any new context immediately (even if update call fails)
     var context = buildPoolContext({
@@ -474,6 +491,8 @@ function initPoolDataLayerObserver(apiUrl) {
       poolId: window.zarPoolData.pool_id,
       number: window.zarPoolData.number,
       context
+    }).catch(function (e) {
+      warn("error updating context: " + JSON.stringify(e));
     });
     return result;
   };
@@ -490,10 +509,23 @@ function initPoolDataLayerObserver(apiUrl) {
       poolId: window.zarPoolData.pool_id,
       number: window.zarPoolData.number,
       context
+    }).catch(function (e) {
+      warn("error updating context: " + JSON.stringify(e));
     });
   }
 
   window.zarPoolDLObserverDone = true;
+}
+
+function clearPoolReturnListeners() {
+  if (visibilityHandler) {
+    document.removeEventListener("visibilitychange", visibilityHandler);
+    visibilityHandler = null;
+  }
+  if (pageshowHandler) {
+    window.removeEventListener("pageshow", pageshowHandler);
+    pageshowHandler = null;
+  }
 }
 
 async function initTrackingPool({ poolData, poolConfig, apiUrl } = {}) {
@@ -508,7 +540,7 @@ async function initTrackingPool({ poolData, poolConfig, apiUrl } = {}) {
   ) {
     msg = "missing pool config: " + JSON.stringify(poolConfig);
     warn(msg);
-    if (poolConfig.initCallback) {
+    if (poolConfig && poolConfig.initCallback) {
       poolConfig.initCallback({ status: NUMBER_POOL_ERROR, msg });
     }
     return poolIntervals;
@@ -557,7 +589,7 @@ async function initTrackingPool({ poolData, poolConfig, apiUrl } = {}) {
       var overlayElements = document.querySelectorAll(
         poolConfig.overlayQuerySelector
       );
-      if (!overlayElements) {
+      if (!overlayElements || overlayElements.length === 0) {
         var msg = "No elems found for:" + poolConfig.overlayQuerySelector;
         warn(msg);
         if (poolConfig.initCallback) {
@@ -571,18 +603,16 @@ async function initTrackingPool({ poolData, poolConfig, apiUrl } = {}) {
       var renewalInterval =
         poolConfig.renewalInterval || NUMBER_POOL_RENEWAL_INTERVAL_MS;
 
+      clearPoolInterval(poolData.pool_id);
       var interval = setInterval(function () {
-        try {
-          renewTrackingPool({
-            overlayElements,
-            apiUrl,
-            contextCallback: poolConfig.contextCallback,
-            initCallback: poolConfig.initCallback
-          });
-        } catch (e) {
-          var msg = "error on interval: " + JSON.stringify(e);
-          warn(msg);
-        }
+        renewTrackingPool({
+          overlayElements,
+          apiUrl,
+          contextCallback: poolConfig.contextCallback,
+          initCallback: poolConfig.initCallback
+        }).catch(function (e) {
+          warn("error on interval: " + JSON.stringify(e));
+        });
       }, renewalInterval);
 
       poolIntervals[poolData.pool_id] = interval;
@@ -591,39 +621,34 @@ async function initTrackingPool({ poolData, poolConfig, apiUrl } = {}) {
       }
 
       var forceRenewOnReturn = function (opts = {}) {
-        try {
-          if (!poolActive()) return;
-          if (
-            (opts.type === "vc" && document.visibilityState === "visible") ||
-            (opts.type === "ps" && opts.persisted === true)
-          ) {
-            renewTrackingPool({
-              overlayElements,
-              apiUrl,
-              contextCallback: poolConfig.contextCallback,
-              initCallback: poolConfig.initCallback
-            });
-          }
-        } catch (e) {
-          warn("error on renew: " + JSON.stringify(e));
+        if (!poolActive()) return;
+        if (
+          (opts.type === "vc" && document.visibilityState === "visible") ||
+          (opts.type === "ps" && opts.persisted === true)
+        ) {
+          renewTrackingPool({
+            overlayElements,
+            apiUrl,
+            contextCallback: poolConfig.contextCallback,
+            initCallback: poolConfig.initCallback
+          }).catch(function (e) {
+            warn("error on renew: " + JSON.stringify(e));
+          });
         }
       };
 
-      document.addEventListener(
-        "visibilitychange",
-        function () {
-          forceRenewOnReturn({ type: "vc" });
-        },
-        { passive: true }
-      );
+      clearPoolReturnListeners();
+      visibilityHandler = function () {
+        forceRenewOnReturn({ type: "vc" });
+      };
+      pageshowHandler = function (e) {
+        forceRenewOnReturn({ type: "ps", persisted: e && e.persisted });
+      };
 
-      window.addEventListener(
-        "pageshow",
-        function (e) {
-          forceRenewOnReturn({ type: "ps", persisted: e && e.persisted });
-        },
-        { passive: true }
-      );
+      document.addEventListener("visibilitychange", visibilityHandler, {
+        passive: true
+      });
+      window.addEventListener("pageshow", pageshowHandler, { passive: true });
     });
   }
 
@@ -642,7 +667,9 @@ function zar({ apiUrl, poolConfig }) {
     },
     pageStart: function ({ payload, config, instance }) {
       payload.properties.zar = getStorage();
-      payload.properties.referrer = document.referrer;
+      if (payload.properties.referrer === undefined) {
+        payload.properties.referrer = document.referrer;
+      }
       payload.properties.is_bot = isBot();
 
       try {
@@ -687,8 +714,13 @@ function zar({ apiUrl, poolConfig }) {
     },
     trackStart: function ({ payload, config, instance }) {
       payload.properties.zar = getStorage();
-      payload.properties.url = window.location.href;
-      payload.properties.referrer = document.referrer;
+      if (payload.properties.url === undefined) {
+        payload.properties.url = window.location.href;
+      }
+      if (payload.properties.referrer === undefined) {
+        payload.properties.referrer = document.referrer;
+      }
+      payload.properties.is_bot = isBot();
       return payload;
     },
     track: function ({ payload, options, instance, config }) {
@@ -721,7 +753,7 @@ function zar({ apiUrl, poolConfig }) {
         var plugin = this.instance.plugins.zar;
         return initTrackingPool({
           poolData: null,
-          poolConfig: Object.assign(plugin.poolConfig(), poolConfig || {}),
+          poolConfig: Object.assign({}, plugin.poolConfig() || {}, poolConfig || {}),
           apiUrl: plugin.apiUrl()
         });
       },
@@ -793,14 +825,18 @@ function init({
 
 // Internal test helpers export
 export const __test__ = {
+  getDefaultApiUrl,
   extractPhoneNumber,
   overlayPhoneNumber,
   revertOverlayNumbers,
   drainPoolDataLayer,
   getPoolId,
   initPoolDataLayerObserver,
+  initTrackingPool,
   renewTrackingPool,
   resetPoolStateForTests: function () {
+    clearPoolIntervals();
+    clearPoolReturnListeners();
     getNumberFailureCount = 0;
     poolIntervals = {};
     lastRenewalAttemptMs = {};

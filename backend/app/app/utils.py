@@ -188,9 +188,10 @@ def create_zar_dict():
 
 
 def get_zar_ids(zar):
-    vid = zar.get("vid", {}).get("id", None) or None
-    sid = zar.get("sid", {}).get("id", None) or None
-    cid = zar.get("cid", {}).get("id", None) or None
+    zar = zar or {}
+    vid = (zar.get("vid") or {}).get("id", None) or None
+    sid = (zar.get("sid") or {}).get("id", None) or None
+    cid = (zar.get("cid") or {}).get("id", None) or None
     return vid, sid, cid
 
 
@@ -240,7 +241,7 @@ def get_zar_dict(zar, headers, sid_cookie=None, cid_cookie=None, create=True, ur
         zar["vid"] = create_vid_dict(t=t, headers=headers)
 
     new_visit = False
-    if zar["vid"].get("isNew", True):
+    if (zar.get("vid") or {}).get("isNew", True):
         new_visit = True
 
     reset_param_value = None
@@ -278,27 +279,93 @@ def unquote_cookies(*args):
     return [unquote(cookie) if cookie else None for cookie in args]
 
 
+MULTIPART_PUBLIC_SUFFIXES = {
+    "ac.uk",
+    "co.id",
+    "co.il",
+    "co.in",
+    "co.jp",
+    "co.kr",
+    "co.nz",
+    "co.th",
+    "co.uk",
+    "co.za",
+    "com.ar",
+    "com.au",
+    "com.br",
+    "com.cn",
+    "com.co",
+    "com.eg",
+    "com.hk",
+    "com.mx",
+    "com.my",
+    "com.ng",
+    "com.pe",
+    "com.ph",
+    "com.pl",
+    "com.sg",
+    "com.tr",
+    "com.tw",
+    "com.ua",
+    "com.vn",
+    "gov.uk",
+    "net.au",
+    "org.au",
+    "org.uk",
+    "webflow.io",
+}
+
+
+def _extract_cookie_domain(raw_domain):
+    if not raw_domain:
+        return None, None
+
+    # Strip port while preserving IPv6 literals like "[::1]:8000"
+    host = raw_domain.strip()
+    if host.startswith("["):
+        end = host.find("]")
+        hostname = host[1:end] if end != -1 else host.strip("[]")
+    else:
+        hostname = host.split(":", 1)[0]
+
+    hostname = hostname.strip().lower().rstrip(".")
+    if not hostname:
+        return None, None
+
+    try:
+        ipaddress.ip_address(hostname)
+        return hostname, None
+    except ValueError:
+        pass
+
+    if "." not in hostname:
+        return hostname, None
+
+    parts = hostname.split(".")
+    if len(parts) >= 3 and ".".join(parts[-2:]) in MULTIPART_PUBLIC_SUFFIXES:
+        return hostname, ".".join(parts[-3:])
+    return hostname, ".".join(parts[-2:])
+
+
 def zar_cookie_params(key, value, headers, **kwargs):
     # https://www.starlette.io/responses/#set-cookie
 
-    domain = None
     raw_domain = None
     if headers["origin"]:
         raw_domain = urlparse(headers["origin"]).netloc
     elif headers["host"]:
         raw_domain = headers["host"]
 
-    if raw_domain:
-        domain = ".".join(raw_domain.split(":")[0].split(".")[-2:])
+    hostname, domain = _extract_cookie_domain(raw_domain)
 
     params = dict(
         key=key,
         value=quote(value),  # URL Encode
         samesite="none",
         httponly=True,
-        secure=True if domain != "testserver" else False,
+        secure=True if hostname != "testserver" else False,
         path="/",
-        domain=domain if domain != "testserver" else None,
+        domain=domain,
     )
     params.update(kwargs)
     if params["max_age"]:

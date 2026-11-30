@@ -1,4 +1,5 @@
-/* eslint-disable no-empty */
+import { warn } from "./utils";
+
 export function Analytics({ app, plugins = [] } = {}) {
   const instance = {
     app,
@@ -33,7 +34,9 @@ export function Analytics({ app, plugins = [] } = {}) {
   plugins.forEach((p) => {
     try {
       p.initialize && p.initialize({ config: p.config, instance });
-    } catch (_) {}
+    } catch (e) {
+      warn("plugin initialize error (" + (p && p.name) + "): " + e);
+    }
   });
 
   return instance;
@@ -69,22 +72,29 @@ async function runPage(instance, payload = {}) {
   if (!payload.type) payload.type = "page";
   payload.properties = getPageData(payload.properties || {});
 
-  Object.values(instance.plugins).forEach((p) => {
+  const pluginList = Object.values(instance.plugins);
+  pluginList.forEach((p) => {
     if (typeof p.pageStart === "function") {
       try {
         const next = p.pageStart({ payload, config: p.config, instance });
         if (next) payload = next;
-      } catch (_) {}
+      } catch (e) {
+        warn("plugin pageStart error (" + p.name + "): " + e);
+      }
     }
   });
 
-  for (const p of Object.values(instance.plugins)) {
-    if (typeof p.page === "function") {
-      try {
-        await p.page({ payload, options: {}, instance, config: p.config });
-      } catch (_) {}
-    }
-  }
+  await Promise.all(
+    pluginList.map(async (p) => {
+      if (typeof p.page === "function") {
+        try {
+          await p.page({ payload, options: {}, instance, config: p.config });
+        } catch (e) {
+          warn("plugin page error (" + p.name + "): " + e);
+        }
+      }
+    })
+  );
   return payload;
 }
 
@@ -103,7 +113,8 @@ async function runTrack(instance, payload = {}) {
     options && typeof options.plugins === "object" ? options.plugins : null;
   const isDisabled = (p) => perCallPlugins && perCallPlugins[p.name] === false;
 
-  Object.values(instance.plugins).forEach((p) => {
+  const pluginList = Object.values(instance.plugins);
+  pluginList.forEach((p) => {
     if (isDisabled(p)) return;
     if (typeof p.trackStart === "function") {
       try {
@@ -114,27 +125,37 @@ async function runTrack(instance, payload = {}) {
           instance
         });
         if (next) payload = next;
-      } catch (_) {}
+      } catch (e) {
+        warn("plugin trackStart error (" + p.name + "): " + e);
+      }
     }
   });
 
-  for (const p of Object.values(instance.plugins)) {
-    if (isDisabled(p)) continue;
-    if (typeof p.track === "function") {
-      try {
-        await p.track({ payload, options, instance, config: p.config });
-      } catch (_) {}
-    }
-  }
+  await Promise.all(
+    pluginList.map(async (p) => {
+      if (isDisabled(p)) return;
+      if (typeof p.track === "function") {
+        try {
+          await p.track({ payload, options, instance, config: p.config });
+        } catch (e) {
+          warn("plugin track error (" + p.name + "): " + e);
+        }
+      }
+    })
+  );
   return payload;
 }
 
 async function runReset(instance, ...args) {
-  for (const p of Object.values(instance.plugins)) {
-    if (typeof p.reset === "function") {
-      try {
-        await p.reset(...args);
-      } catch (_) {}
-    }
-  }
+  await Promise.all(
+    Object.values(instance.plugins).map(async (p) => {
+      if (typeof p.reset === "function") {
+        try {
+          await p.reset(...args);
+        } catch (e) {
+          warn("plugin reset error (" + p.name + "): " + e);
+        }
+      }
+    })
+  );
 }

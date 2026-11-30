@@ -1,5 +1,7 @@
 import asyncio
+from collections import OrderedDict
 import csv
+from functools import lru_cache
 import ipaddress
 import json
 import math
@@ -24,12 +26,22 @@ MAXMIND_GEOIP_AREA_CODE_NEAR_LIMIT = 1
 MAXMIND_GEOIP_AREA_CODE_FAR_LIMIT = 3
 MAXMIND_GEOIP_CLOSEST_AREA_CODE_DISTANCE_THRESHOLD_MILES = 50
 MAXMIND_GEOIP_CACHE_KEY_PREFIX = "geoip:area_codes"
+MAXMIND_GEOIP_DB_CACHE_MAXSIZE = 10000
 DEFAULT_MAXMIND_GEOIP_DB_PATH = "/app/custom/GeoLite2-City.mmdb"
 
 SUPPORTED_MAXMIND_COUNTRY_CODES = {
     # "CA", # Canada
     # "PR", # Puerto Rico
     "US",
+}
+
+US_STATE_CODES = {
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL",
+    "GA", "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA", "ME",
+    "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH",
+    "NJ", "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI",
+    "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI",
+    "WY",
 }
 
 _MAXMIND_GEOIP_CACHE_MISS = object()
@@ -43,6 +55,9 @@ _MAXMIND_GEOIP_DB_READER_PATH = None
 _MAXMIND_GEOIP_DB_FAILED_PATH = None
 _MAXMIND_GEOIP_DB_UNCONFIGURED_WARNED = False
 _MAXMIND_GEOIP_DB_LOCK = Lock()
+_MAXMIND_GEOIP_DB_CACHE = OrderedDict()
+_MAXMIND_GEOIP_DB_CACHE_READER = None
+_MAXMIND_GEOIP_DB_CACHE_LOCK = Lock()
 
 
 def init_maxmind_geoip():
@@ -127,7 +142,7 @@ def init_maxmind_geoip_db():
 
 def close_maxmind_geoip_db():
     global _MAXMIND_GEOIP_DB_READER, _MAXMIND_GEOIP_DB_READER_PATH
-    global _MAXMIND_GEOIP_DB_FAILED_PATH
+    global _MAXMIND_GEOIP_DB_FAILED_PATH, _MAXMIND_GEOIP_DB_CACHE_READER
 
     with _MAXMIND_GEOIP_DB_LOCK:
         if _MAXMIND_GEOIP_DB_READER:
@@ -135,6 +150,10 @@ def close_maxmind_geoip_db():
             _MAXMIND_GEOIP_DB_READER = None
         _MAXMIND_GEOIP_DB_READER_PATH = None
         _MAXMIND_GEOIP_DB_FAILED_PATH = None
+
+    with _MAXMIND_GEOIP_DB_CACHE_LOCK:
+        _MAXMIND_GEOIP_DB_CACHE.clear()
+        _MAXMIND_GEOIP_DB_CACHE_READER = None
 
 
 def get_maxmind_geoip_db_reader():
@@ -1557,13 +1576,13 @@ AREA_CODES = {
     "670": {
         "Metro Area": "Saipan, MP",
         "Latitude": "15.18",
-        "Longitude": "-145.75",
+        "Longitude": "145.75",
         "Population": 51000,
     },
     "671": {
         "Metro Area": "Dededo, GU",
         "Latitude": "13.52",
-        "Longitude": "-144.84",
+        "Longitude": "144.84",
         "Population": 170000,
     },
     "678": {
@@ -1598,7 +1617,7 @@ AREA_CODES = {
     },
     "684": {
         "Metro Area": "Pago Pago, AS",
-        "Latitude": "14.28",
+        "Latitude": "-14.28",
         "Longitude": "-170.7",
         "Population": 50000,
     },
@@ -2533,29 +2552,72 @@ def haversine_distance(point1, point2):
     return distance
 
 
-def zip_to_area_code_distance(zip_code, area_code):
-    zip_loc = nomi.query_postal_code(zip_code)
-    zip_lat_lon = (float(zip_loc.latitude), float(zip_loc.longitude))
+_PARSED_AREA_CODES_SOURCE = None
+_PARSED_AREA_CODES = []
+_PARSED_AREA_CODE_COORDS = {}
 
-    area_code_info = AREA_CODES.get(area_code)
-    if not area_code_info:
+
+def _get_area_code_region_code(area_code_info):
+    metro_area = area_code_info.get("Metro Area", "")
+    if "," not in metro_area:
+        return None
+
+    region_code = metro_area.rsplit(",", 1)[1].strip().upper()
+    return region_code or None
+
+
+def _get_parsed_area_codes():
+    global _PARSED_AREA_CODES_SOURCE, _PARSED_AREA_CODES, _PARSED_AREA_CODE_COORDS
+
+    if _PARSED_AREA_CODES_SOURCE is AREA_CODES:
+        return _PARSED_AREA_CODES, _PARSED_AREA_CODE_COORDS
+
+    parsed = []
+    coords = {}
+    for area_code, area_code_info in AREA_CODES.items():
+        try:
+            area_lat = float(area_code_info["Latitude"])
+            area_lon = float(area_code_info["Longitude"])
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        region_code = _get_area_code_region_code(area_code_info)
+        population = int(area_code_info.get("Population", 0) or 0)
+        parsed.append((area_code, area_lat, area_lon, region_code, population))
+        coords[area_code] = (area_lat, area_lon)
+
+    _PARSED_AREA_CODES = parsed
+    _PARSED_AREA_CODE_COORDS = coords
+    _PARSED_AREA_CODES_SOURCE = AREA_CODES
+    return _PARSED_AREA_CODES, _PARSED_AREA_CODE_COORDS
+
+
+_get_parsed_area_codes()
+
+
+@lru_cache(maxsize=50000)
+def _get_postal_code_lat_lon(zip_code):
+    zip_loc = nomi.query_postal_code(zip_code)
+    return (float(zip_loc.latitude), float(zip_loc.longitude))
+
+
+def zip_to_area_code_distance(zip_code, area_code):
+    zip_lat_lon = _get_postal_code_lat_lon(str(zip_code).strip())
+
+    _, area_code_coords = _get_parsed_area_codes()
+    area_code_lat_lon = area_code_coords.get(area_code)
+    if not area_code_lat_lon:
         warn(f"Area code {area_code} not found.")
         return None
 
-    area_code_lat_lon = (
-        float(area_code_info["Latitude"]),
-        float(area_code_info["Longitude"]),
-    )
     dist = haversine_distance(zip_lat_lon, area_code_lat_lon)
     rounded = round(dist, 1)
     return rounded if math.isfinite(rounded) else None
 
 
 def zip_to_zip_distance(zip_code1, zip_code2):
-    zip_loc1 = nomi.query_postal_code(zip_code1)
-    zip_loc2 = nomi.query_postal_code(zip_code2)
-    point1 = (float(zip_loc1.latitude), float(zip_loc1.longitude))
-    point2 = (float(zip_loc2.latitude), float(zip_loc2.longitude))
+    point1 = _get_postal_code_lat_lon(str(zip_code1).strip())
+    point2 = _get_postal_code_lat_lon(str(zip_code2).strip())
     dist = haversine_distance(point1, point2)
     rounded = round(dist, 1)
     return rounded if math.isfinite(rounded) else None
@@ -2600,15 +2662,6 @@ def _set_cached_maxmind_geoip_lookup(ip, area_codes):
         warn(f"Could not write MaxMind GeoIP cache for {ip}: {str(e)}")
 
 
-def _get_area_code_region_code(area_code_info):
-    metro_area = area_code_info.get("Metro Area", "")
-    if "," not in metro_area:
-        return None
-
-    region_code = metro_area.rsplit(",", 1)[1].strip().upper()
-    return region_code or None
-
-
 def _rank_area_codes_for_geoip_location(
     country_iso_code, subdivision_iso_code, lat, lon
 ):
@@ -2620,18 +2673,18 @@ def _rank_area_codes_for_geoip_location(
         for region_code in [country_iso_code, subdivision_iso_code]
         if region_code
     }
+    restrict_to_us_states = (country_iso_code == "US") or (
+        country_iso_code is None and SUPPORTED_MAXMIND_COUNTRY_CODES == {"US"}
+    )
 
     candidates = []
     has_coordinates = lat is not None and lon is not None
+    parsed_area_codes, _ = _get_parsed_area_codes()
 
-    for area_code, area_code_info in AREA_CODES.items():
-        try:
-            area_lat = float(area_code_info["Latitude"])
-            area_lon = float(area_code_info["Longitude"])
-        except (KeyError, TypeError, ValueError):
+    for area_code, area_lat, area_lon, region_code, population in parsed_area_codes:
+        if restrict_to_us_states and region_code not in US_STATE_CODES:
             continue
 
-        region_code = _get_area_code_region_code(area_code_info)
         region_match = region_code in matching_region_codes if region_code else False
         if not has_coordinates and not region_match:
             continue
@@ -2641,7 +2694,6 @@ def _rank_area_codes_for_geoip_location(
         else:
             distance = math.inf
 
-        population = int(area_code_info.get("Population", 0) or 0)
         candidates.append((0 if region_match else 1, distance, -population, area_code))
 
     if not candidates:
@@ -2755,7 +2807,7 @@ async def async_geoip_area_codes_from_ip(ip):
 
 
 def geoip_db_area_codes_from_ip(ip):
-    global _MAXMIND_GEOIP_DB_UNCONFIGURED_WARNED
+    global _MAXMIND_GEOIP_DB_UNCONFIGURED_WARNED, _MAXMIND_GEOIP_DB_CACHE_READER
 
     normalized_ip = _normalize_global_ip(ip)
     if not normalized_ip:
@@ -2768,16 +2820,36 @@ def geoip_db_area_codes_from_ip(ip):
             _MAXMIND_GEOIP_DB_UNCONFIGURED_WARNED = True
         return None
 
+    with _MAXMIND_GEOIP_DB_CACHE_LOCK:
+        if _MAXMIND_GEOIP_DB_CACHE_READER is not reader:
+            _MAXMIND_GEOIP_DB_CACHE.clear()
+            _MAXMIND_GEOIP_DB_CACHE_READER = reader
+        if normalized_ip in _MAXMIND_GEOIP_DB_CACHE:
+            _MAXMIND_GEOIP_DB_CACHE.move_to_end(normalized_ip)
+            cached = _MAXMIND_GEOIP_DB_CACHE[normalized_ip]
+            return list(cached) if cached is not None else None
+
     try:
         response = reader.city(normalized_ip)
     except geoip2.errors.AddressNotFoundError:
         info(f"MaxMind GeoIP DB address not found for {normalized_ip}")
-        return None
+        area_codes = None
     except Exception as e:
         warn(f"MaxMind GeoIP DB lookup failed for {normalized_ip}: {str(e)}")
         return None
+    else:
+        area_codes = _area_codes_from_city_response(response)
 
-    return _area_codes_from_city_response(response)
+    with _MAXMIND_GEOIP_DB_CACHE_LOCK:
+        if _MAXMIND_GEOIP_DB_CACHE_READER is reader:
+            _MAXMIND_GEOIP_DB_CACHE[normalized_ip] = (
+                tuple(area_codes) if area_codes is not None else None
+            )
+            _MAXMIND_GEOIP_DB_CACHE.move_to_end(normalized_ip)
+            while len(_MAXMIND_GEOIP_DB_CACHE) > MAXMIND_GEOIP_DB_CACHE_MAXSIZE:
+                _MAXMIND_GEOIP_DB_CACHE.popitem(last=False)
+
+    return area_codes
 
 
 CRITERIA_AREA_CODES = {}

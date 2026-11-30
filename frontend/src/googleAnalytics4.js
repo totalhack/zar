@@ -1,4 +1,5 @@
 function gtag() {
+  window.dataLayer = window.dataLayer || [];
   window.dataLayer.push(arguments);
 }
 
@@ -7,6 +8,7 @@ window.gtag = gtag;
 // https://github.com/idmadj/ga-gtag/blob/master/src/index.js
 function gtagInit({ trackingId, configParams = {}, setParams = {} }) {
   var scriptId = 'ga-gtag';
+  window.dataLayer = window.dataLayer || [];
 
   if (document.getElementById(scriptId)) return;
 
@@ -18,10 +20,8 @@ function gtagInit({ trackingId, configParams = {}, setParams = {} }) {
   script.src = 'https://www.googletagmanager.com/gtag/js?id=' + trackingId;
   head.insertBefore(script, head.firstChild);
 
-  window.dataLayer = window.dataLayer || [];
-
   gtag('js', new Date());
-  if (setParams) {
+  if (setParams && Object.keys(setParams).length > 0) {
     gtag('set', setParams);
   }
   gtag('config', trackingId, configParams);

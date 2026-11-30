@@ -26,6 +26,8 @@ MINUTES = 60
 HOURS = 60 * MINUTES
 DAYS = 24 * HOURS
 NUMBER_POOL_CONNECT_TRIES = 5
+NUMBER_POOL_SOCKET_CONNECT_TIMEOUT = 2
+NUMBER_POOL_SOCKET_TIMEOUT = 5
 # TODO read these from pool configs
 # If number hasn't been renewed in this time, mark expired (eligible to be taken)
 NUMBER_POOL_CACHE_EXPIRATION = 5 * MINUTES
@@ -105,14 +107,19 @@ number_pool_conn = None
 def get_number_pool_conn(tries=NUMBER_POOL_CONNECT_TRIES, refresh=False):
     global number_pool_conn
     if (not number_pool_conn) or refresh:
+        conn = None
         while True:
             try:
-                number_pool_conn = redis.Redis(
+                candidate = redis.Redis(
                     host=settings.REDIS_HOST,
                     port=6379,
                     password=settings.REDIS_PASSWORD,
                     decode_responses=True,
+                    socket_connect_timeout=NUMBER_POOL_SOCKET_CONNECT_TIMEOUT,
+                    socket_timeout=NUMBER_POOL_SOCKET_TIMEOUT,
                 )
+                candidate.ping()
+                conn = candidate
                 info("Connected to Redis number pool")
                 break
             except Exception as e:
@@ -120,10 +127,14 @@ def get_number_pool_conn(tries=NUMBER_POOL_CONNECT_TRIES, refresh=False):
                 if tries <= 0:
                     msg = f"Could not connect to Redis number pool: {str(e)}"
                     error(msg)
-                    rollbar.report_message(dict(msg=msg), "error")
+                    if settings.ROLLBAR_ENABLED:
+                        rollbar.report_message(dict(msg=msg), "error")
                     break
                 warn("Retrying Redis number pool connection...")
                 time.sleep(1)
+        if conn is not None:
+            number_pool_conn = conn
+        return conn
     return number_pool_conn
 
 
@@ -192,7 +203,8 @@ class NumberPoolAPI:
             self._pool_properties_cache_updated_at[pool_id] = time.monotonic()
             return res
         msg = f"Pool properties not found for pool {pool_id}"
-        rollbar.report_message(dict(msg=msg), "warning")
+        if settings.ROLLBAR_ENABLED:
+            rollbar.report_message(dict(msg=msg), "warning")
         return {}
 
     def set_pool_properties(self, pool_id, pool_row):
@@ -270,14 +282,18 @@ class NumberPoolAPI:
         if errors:
             msg = f"unable to init {len(errors)}/{len(pools)} pools:\n{errors}"
             error(msg)
-            rollbar.report_message(dict(msg=msg), "error")
+            if settings.ROLLBAR_ENABLED:
+                rollbar.report_message(dict(msg=msg), "error")
 
         pp(counts)
         info(f"took {time.time() - start:.3f}s")
         return counts
 
     def refresh_conn(self, conn_tries=NUMBER_POOL_CONNECT_TRIES):
-        self.conn = get_number_pool_conn(tries=conn_tries, refresh=True)
+        conn = get_number_pool_conn(tries=conn_tries, refresh=True)
+        if not conn:
+            raise NumberPoolUnavailable("could not connect to pool")
+        self.conn = conn
 
     def get_pool_number_context(self, number, with_age=False):
         res = self.conn.get(number)
@@ -438,6 +454,7 @@ class NumberPoolAPI:
         number = None
         from_sid = False
         key_mismatch = False
+        stale_sid_number = False
         sid_number_mismatch = False
         request_sid = self._get_session_id(pool_id, request_context)
 
@@ -471,9 +488,21 @@ class NumberPoolAPI:
 
                     if status == NumberStatus.FREE:
                         dbg(f"{request_sid}: target number {target_number} free")
-                        number = self._lease_free_number(
-                            pool_id, target_number, request_context
-                        )
+                        try:
+                            number = self._lease_free_number(
+                                pool_id, target_number, request_context
+                            )
+                        except NumberNotFound:
+                            if from_sid:
+                                warn(
+                                    f"{request_sid}: stale SID number {target_number} no longer in pool {pool_id}"
+                                )
+                                self._remove_session_number(
+                                    pool_id, request_sid, expected_number=target_number
+                                )
+                                stale_sid_number = True
+                            else:
+                                raise
                     elif status == NumberStatus.EXPIRED:
                         dbg(f"{request_sid}: target number {target_number} expired")
                         number = self._lease_expired_number(
@@ -483,41 +512,53 @@ class NumberPoolAPI:
                         dbg(
                             f"{request_sid}: target number {target_number} taken, renewal requested"
                         )
-                        if request_context:
+                        curr_sid = self._get_session_id(
+                            pool_id, ctx.get("request_context") or {}
+                        )
+                        if request_context and curr_sid == request_sid:
                             # HACK: we can overwrite everything besides these dicts which need to be merged
                             # such that the new request_context values take precedence. We should
                             # probably change this to a more proper dict merge!
-                            visits = ctx["request_context"].get("visits", None) or {}
+                            visits = dict(ctx["request_context"].get("visits", None) or {})
                             updated_visits = list(request_context.get("visits") or {})
                             visits.update(request_context.get("visits", None) or {})
-                            request_context["visits"] = visits
+                            merged_request_context = dict(request_context)
+                            merged_request_context["visits"] = visits
 
-                            latest_context = (
+                            latest_context = dict(
                                 ctx["request_context"].get("latest_context", {}) or {}
                             )
                             latest_context.update(
                                 request_context.get("latest_context", {}) or {}
                             )
-                            request_context["latest_context"] = latest_context
+                            merged_request_context["latest_context"] = latest_context
 
-                            ctx["request_context"].update(request_context)
+                            ctx["request_context"].update(merged_request_context)
                             self._limit_context_visits(
                                 ctx["request_context"], updated_visits
                             )
+                        elif request_context:
+                            # Preserve incoming request_context untouched; pass a copy with
+                            # incoming sid so _renew_number triggers NumberSessionKeyMismatch.
+                            ctx = dict(ctx, request_context=dict(request_context))
                         try:
                             res = self._renew_number(
                                 pool_id, target_number, context=ctx, from_sid=from_sid
                             )
                             if res:
                                 number = target_number
-                        except NumberSessionKeyMismatch as e:
+                        except NumberSessionKeyMismatch:
                             # Can happen if, for example, a user comes back later and their
-                            # number has been leased out to another session. Let it go on to
-                            # leasing a random number instead.
+                            # number has been leased out to another session. Clear the stale
+                            # mapping and let it go on to leasing a fresh number instead.
+                            if from_sid and request_sid:
+                                self._remove_session_number(
+                                    pool_id, request_sid, expected_number=target_number
+                                )
                             key_mismatch = True
 
                 if (not number) and (
-                    (not from_sid) or (key_mismatch and not sid_number_mismatch)
+                    (not from_sid) or key_mismatch or stale_sid_number
                 ):
                     if area_code_pool:
                         number = self._lease_area_code_number(
@@ -532,7 +573,7 @@ class NumberPoolAPI:
         if not number:
             msg = "No numbers available"
             exc = NumberPoolEmpty
-            if from_sid:
+            if from_sid and not (key_mismatch or stale_sid_number):
                 msg = "Session number unavailable"
                 exc = SessionNumberUnavailable
             error(msg + f": {locals()}")
@@ -625,6 +666,9 @@ class NumberPoolAPI:
     def _get_session_number_hash_name(self, pool_id):
         return f"Pool: {pool_id} / SID Number Hash"
 
+    def _get_session_number_key(self, pool_id, sid):
+        return f"pool_sid:{pool_id}:{sid}"
+
     def _get_free_numbers(self, pool_id):
         return set(self.conn.smembers(self._get_free_pool_name(pool_id)))
 
@@ -643,6 +687,10 @@ class NumberPoolAPI:
         sid = self._get_session_id(pool_id, request_context)
         if not sid:
             return None
+        number = self.conn.get(self._get_session_number_key(pool_id, sid))
+        if number:
+            return number
+        # Legacy fallback for sessions written before TTL-key migration
         return self.conn.hget(self._get_session_number_hash_name(pool_id), sid)
 
     def _get_pool_ip_key(self, pool_id):
@@ -720,9 +768,27 @@ class NumberPoolAPI:
     # NOTE Everything below is expected to be called with a pool lock held!
 
     def _add_session_number(self, pool_id, sid, number):
-        return self.conn.hset(
-            self._get_session_number_hash_name(pool_id), sid, value=number
+        return self.conn.set(
+            self._get_session_number_key(pool_id, sid),
+            number,
+            ex=NUMBER_POOL_MAX_RENEWAL_AGE,
         )
+
+    def _remove_session_number(self, pool_id, sid, expected_number=None):
+        if not sid:
+            return
+        key = self._get_session_number_key(pool_id, sid)
+        hash_name = self._get_session_number_hash_name(pool_id)
+        if expected_number is not None:
+            current = self.conn.get(key)
+            if current == expected_number:
+                self.conn.delete(key)
+            legacy = self.conn.hget(hash_name, sid)
+            if legacy == expected_number:
+                self.conn.hdel(hash_name, sid)
+        else:
+            self.conn.delete(key)
+            self.conn.hdel(hash_name, sid)
 
     def _get_pool_numbers(self, pool_id):
         return self._get_free_numbers(pool_id) | self._get_taken_numbers(pool_id)
@@ -748,11 +814,14 @@ class NumberPoolAPI:
         self.conn.delete(*numbers)
         # remove from free
         self.conn.srem(self._get_free_pool_name(pool_id), *numbers)
-        # remove session -> number mappings
+        # remove session -> number mappings (TTL keys + legacy hash)
         if sids:
+            sid_keys = [self._get_session_number_key(pool_id, sid) for sid in sids]
+            self.conn.delete(*sid_keys)
             self.conn.hdel(self._get_session_number_hash_name(pool_id), *sids)
 
     def _take_number(self, pool_id, number, request_context, update=False):
+        prev_ctx = self.get_pool_number_context(number) if update else None
         context = self._create_number_context(pool_id, request_context)
         if update:
             res = self._update_taken_number(pool_id, number, context)
@@ -761,6 +830,12 @@ class NumberPoolAPI:
         raiseifnot(res, f"Failed to take number: {pool_id}/{number}")
         self.set_number_context(number, context)
         sid = self._get_session_id(pool_id, request_context)
+        if prev_ctx:
+            prev_sid = self._get_session_id(
+                pool_id, prev_ctx.get("request_context", {}) or {}
+            )
+            if prev_sid and prev_sid != sid:
+                self._remove_session_number(pool_id, prev_sid, expected_number=number)
         if sid:
             self._add_session_number(pool_id, sid, number)
         return res
@@ -798,8 +873,8 @@ class NumberPoolAPI:
         res = self._update_taken_number(pool_id, number, context)
         raiseifnot(res, f"Failed to renew number: {pool_id}/{number}")
         self.set_number_context(number, context)
-        if sid and (not from_sid):
-            # Ensure this SID is associated with this number
+        if sid:
+            # Ensure this SID is associated with this number (and TTL is refreshed)
             self._add_session_number(pool_id, sid, number)
         return res
 
@@ -836,6 +911,8 @@ class NumberPoolAPI:
             warn(f"Area code not specified, using fallback {fallback_area_code}")
             area_codes = [fallback_area_code]
 
+        expired_taken_numbers = None
+
         for area_code in area_codes:
             raiseifnot(
                 isinstance(area_code, str)
@@ -848,7 +925,7 @@ class NumberPoolAPI:
             dbg(f"Searching for number with area code {area_code} in {pool_id}")
 
             for number in self.conn.sscan_iter(
-                self._get_free_pool_name(pool_id), match=pattern, count=10
+                self._get_free_pool_name(pool_id), match=pattern, count=500
             ):
                 leased_number = self._lease_free_number(
                     pool_id, number, request_context
@@ -858,8 +935,14 @@ class NumberPoolAPI:
 
             dbg(f"No free number found for area code {area_code}, checking expired...")
 
+            if expired_taken_numbers is None:
+                expiration_cutoff = time.time() - self.get_cache_expiration(pool_id)
+                expired_taken_numbers = self.conn.zrangebyscore(
+                    self._get_taken_pool_name(pool_id), "-inf", expiration_cutoff
+                )
+
             max_expired_tries = 3
-            for number in self.conn.zrange(self._get_taken_pool_name(pool_id), 0, -1):
+            for number in expired_taken_numbers:
                 if not number.startswith(area_code):
                     continue
 
@@ -924,7 +1007,15 @@ class NumberPoolAPI:
         )
         ctx = self.get_pool_number_context(number)
         ctx["renewed_at"] = renewed_at
+        self._update_taken_number(ctx["pool_id"], number, ctx)
         self.set_number_context(number, ctx)
+
+    def reset_pool(self, pool_id, numbers=None, preserve=True):
+        try:
+            with self._get_pool_lock(pool_id):
+                self._reset_pool(pool_id, numbers=numbers, preserve=preserve)
+        except LockError:
+            raise NumberPoolUnavailable(f"Could not acquire pool {pool_id} lock")
 
     def _reset_pool(self, pool_id, numbers=None, preserve=True):
         target_numbers = numbers or self.get_pool_numbers_from_db(pool_id)
@@ -935,8 +1026,8 @@ class NumberPoolAPI:
             # Add only new numbers
             adds = target_numbers - current_numbers
         else:
-            # Remove and re-add all
-            removes = target_numbers
+            # Remove all existing and target numbers, then re-add target numbers
+            removes = current_numbers | target_numbers
             adds = target_numbers
         if removes:
             self._remove_numbers(pool_id, removes)
