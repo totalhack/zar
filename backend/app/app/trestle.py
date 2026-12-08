@@ -6,7 +6,12 @@ import time
 import requests
 from tlbx import warn, st
 
-from app.geo import zip_to_area_code_distance, zip_to_zip_distance
+from app.geo import (
+    get_area_code_state,
+    get_zip_state,
+    zip_to_area_code_distance,
+    zip_to_zip_distance,
+)
 
 
 TRESTLE_API_URL = "https://api.trestleiq.com/3.1/caller_id"
@@ -14,8 +19,11 @@ TRESTLE_REQUEST_TIMEOUT = 1.0
 TRESTLE_CACHE_TTL_SECONDS = 14 * 24 * 60 * 60
 TRESTLE_CACHE_KEY_PREFIX = "trestle:caller"
 TRESTLE_FROM_ZIP_DISTANCE_LIMIT_MILES = 20
+TRESTLE_SAME_STATE_FROM_ZIP_DISTANCE_LIMIT_MILES = 15
 TRESTLE_AREA_CODE_DISTANCE_LIMIT_MILES = 25
 TRESTLE_AREA_CODE_ONLY_DISTANCE_LIMIT_MILES = 25
+TRESTLE_LANDLINE_FROM_ZIP_DISTANCE_LIMIT_MILES = 50
+TRESTLE_LANDLINE_AREA_CODE_DISTANCE_LIMIT_MILES = 50
 
 _CACHE_MISS = object()
 _DEFAULT_REQUESTS_GET = requests.get
@@ -209,7 +217,40 @@ def _zip_to_area_code_distance(zip_code, area_code):
         return None
 
 
-def _get_trestle_zip_trust(trestle_zip, from_zip, user_area_code):
+def _trestle_zip_matches_area_code_state(
+    trestle_zip, user_area_code, trestle_state_code=None
+):
+    try:
+        area_code_state = get_area_code_state(user_area_code)
+    except Exception:
+        area_code_state = None
+    if not area_code_state:
+        return False
+
+    zip_state = (
+        trestle_state_code.strip().upper()
+        if isinstance(trestle_state_code, str) and trestle_state_code.strip()
+        else None
+    )
+    if not zip_state:
+        try:
+            zip_state = get_zip_state(trestle_zip)
+        except Exception:
+            zip_state = None
+
+    return bool(zip_state and zip_state == area_code_state)
+
+
+def _get_trestle_zip_trust(
+    trestle_zip,
+    from_zip,
+    user_area_code,
+    *,
+    line_type=None,
+    is_prepaid=None,
+    is_active=None,
+    trestle_state_code=None,
+):
     if not trestle_zip:
         return None, "invalid_zip"
 
@@ -217,7 +258,18 @@ def _get_trestle_zip_trust(trestle_zip, from_zip, user_area_code):
     if from_zip == trestle_zip:
         return trestle_zip, "exact_from_zip"
 
+    # Weak address linkage on prepaid or non-fixed VoIP numbers requires exact from_zip match.
+    if is_prepaid is True:
+        return None, "prepaid_requires_exact_from_zip"
+    if line_type == "NonFixedVOIP":
+        return None, "non_fixed_voip_requires_exact_from_zip"
+
     trestle_area_code_distance = _zip_to_area_code_distance(trestle_zip, user_area_code)
+    same_state = _trestle_zip_matches_area_code_state(
+        trestle_zip, user_area_code, trestle_state_code
+    )
+    is_active_landline = line_type == "Landline" and is_active is not False
+
     if from_zip is None:
         if (
             trestle_area_code_distance is not None
@@ -225,6 +277,15 @@ def _get_trestle_zip_trust(trestle_zip, from_zip, user_area_code):
             <= TRESTLE_AREA_CODE_ONLY_DISTANCE_LIMIT_MILES
         ):
             return trestle_zip, "nearby_area_code"
+        if is_active_landline and same_state:
+            return trestle_zip, "landline_same_state_area_code"
+        if (
+            is_active_landline
+            and trestle_area_code_distance is not None
+            and trestle_area_code_distance
+            <= TRESTLE_LANDLINE_AREA_CODE_DISTANCE_LIMIT_MILES
+        ):
+            return trestle_zip, "landline_nearby_area_code"
         return None, "conflicting_signals"
 
     from_area_code_distance = _zip_to_area_code_distance(from_zip, user_area_code)
@@ -240,7 +301,24 @@ def _get_trestle_zip_trust(trestle_zip, from_zip, user_area_code):
             <= TRESTLE_AREA_CODE_ONLY_DISTANCE_LIMIT_MILES
         ):
             return trestle_zip, "nearby_area_code_with_from_zip"
+        if is_active_landline and same_state:
+            return trestle_zip, "landline_same_state_area_code"
+        if (
+            is_active_landline
+            and trestle_area_code_distance is not None
+            and trestle_area_code_distance
+            <= TRESTLE_LANDLINE_AREA_CODE_DISTANCE_LIMIT_MILES
+        ):
+            return trestle_zip, "landline_nearby_area_code"
         return None, "conflicting_signals"
+
+    # When Trestle and carrier from_zip agree locally in the area code's state,
+    # do not penalize callers outside the single metro centroid of wide/whole-state area codes.
+    if (
+        from_zip_distance <= TRESTLE_SAME_STATE_FROM_ZIP_DISTANCE_LIMIT_MILES
+        and same_state
+    ):
+        return trestle_zip, "nearby_from_zip_same_state_area_code"
 
     if (
         from_zip_distance <= TRESTLE_FROM_ZIP_DISTANCE_LIMIT_MILES
@@ -250,6 +328,13 @@ def _get_trestle_zip_trust(trestle_zip, from_zip, user_area_code):
         and from_area_code_distance <= TRESTLE_AREA_CODE_DISTANCE_LIMIT_MILES
     ):
         return trestle_zip, "nearby_from_zip_and_area_code"
+
+    if (
+        is_active_landline
+        and from_zip_distance <= TRESTLE_LANDLINE_FROM_ZIP_DISTANCE_LIMIT_MILES
+    ):
+        return trestle_zip, "landline_nearby_from_zip"
+
     return None, "conflicting_signals"
 
 
@@ -275,7 +360,13 @@ def get_trestle_enrichment(
     if current_address.get("location_type") == "Address":
         trestle_zip = normalize_us_zip(current_address.get("postal_code"))
     trusted_zip, trust_reason = _get_trestle_zip_trust(
-        trestle_zip, from_zip, user_area_code
+        trestle_zip,
+        from_zip,
+        user_area_code,
+        line_type=(data or {}).get("line_type"),
+        is_prepaid=(data or {}).get("is_prepaid"),
+        is_active=current_address.get("is_active"),
+        trestle_state_code=current_address.get("state_code"),
     )
     if lookup["status"] != "success":
         trust_reason = "not_applicable"

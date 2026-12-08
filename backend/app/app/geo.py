@@ -1015,6 +1015,12 @@ AREA_CODES = {
         "Longitude": "-87.75",
         "Population": 1000000,
     },
+    "465": {
+        "Metro Area": "New York, NY",
+        "Latitude": "40.71",
+        "Longitude": "-74.01",
+        "Population": 7000000,
+    },
     "469": {
         "Metro Area": "Dallas, TX",
         "Latitude": "32.78",
@@ -1026,6 +1032,12 @@ AREA_CODES = {
         "Latitude": "33.75",
         "Longitude": "-84.39",
         "Population": 5500000,
+    },
+    "471": {
+        "Metro Area": "Southaven, MS",
+        "Latitude": "34.99",
+        "Longitude": "-90.0",
+        "Population": 800000,
     },
     "472": {
         "Metro Area": "Fayetteville, NC",
@@ -2173,6 +2185,12 @@ AREA_CODES = {
         "Longitude": "-72.69",
         "Population": 1200000,
     },
+    "861": {
+        "Metro Area": "Peoria, IL",
+        "Latitude": "40.69",
+        "Longitude": "-89.59",
+        "Population": 600000,
+    },
     "862": {
         "Metro Area": "Newark, NJ",
         "Latitude": "40.74",
@@ -2316,6 +2334,12 @@ AREA_CODES = {
         "Latitude": "44.51",
         "Longitude": "-88.01",
         "Population": 950000,
+    },
+    "924": {
+        "Metro Area": "Rochester, MN",
+        "Latitude": "44.02",
+        "Longitude": "-92.46",
+        "Population": 600000,
     },
     "925": {
         "Metro Area": "Concord, CA",
@@ -2599,6 +2623,22 @@ _get_parsed_area_codes()
 def _get_postal_code_lat_lon(zip_code):
     zip_loc = nomi.query_postal_code(zip_code)
     return (float(zip_loc.latitude), float(zip_loc.longitude))
+
+
+@lru_cache(maxsize=50000)
+def get_zip_state(zip_code):
+    zip_loc = nomi.query_postal_code(str(zip_code).strip())
+    state_code = getattr(zip_loc, "state_code", None)
+    if isinstance(state_code, str) and state_code.strip():
+        return state_code.strip().upper()
+    return None
+
+
+def get_area_code_state(area_code):
+    area_code_info = AREA_CODES.get(str(area_code).strip()) if area_code else None
+    if not area_code_info:
+        return None
+    return _get_area_code_region_code(area_code_info)
 
 
 def zip_to_area_code_distance(zip_code, area_code):

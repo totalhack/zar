@@ -1267,6 +1267,20 @@ async def save_call_enrichment(call_id, call_from, call_to, from_zip, enrichment
         warn(f"Failed to save call enrichment for {call_id}: {str(e)}")
 
 
+def _get_latest_context_zip(latest_ctx):
+    if not isinstance(latest_ctx, dict):
+        return None
+    # User-specified ZIP on the page/form takes precedence over inferred pool Best Zip.
+    specified_zip = latest_ctx.get("Zip")
+    if isinstance(specified_zip, str):
+        specified_zip = specified_zip.strip()
+    if specified_zip:
+        return specified_zip
+    if settings.POOL_CONTEXT_ZIP_KEY:
+        return rgetkey(latest_ctx, settings.POOL_CONTEXT_ZIP_KEY, None)
+    return None
+
+
 async def add_trestle_enrichment(
     user_ctx,
     ctx,
@@ -1286,9 +1300,7 @@ async def add_trestle_enrichment(
         user_zip = rgetkey(existing_user_ctx, settings.USER_CONTEXT_ZIP_KEY, None)
 
     latest_ctx = (ctx or {}).get("request_context", {}).get("latest_context", {})
-    pool_zip = None
-    if latest_ctx and settings.POOL_CONTEXT_ZIP_KEY:
-        pool_zip = rgetkey(latest_ctx, settings.POOL_CONTEXT_ZIP_KEY, None)
+    pool_zip = _get_latest_context_zip(latest_ctx)
 
     if user_zip or pool_zip:
         return user_ctx
@@ -1477,12 +1489,8 @@ async def track_call(
 
     # Populate the final context with the area code distance if possible
     latest_ctx = ctx.get("request_context", {}).get("latest_context", {})
-    if (
-        latest_ctx
-        and settings.POOL_CONTEXT_ZIP_KEY
-        and rgetkey(latest_ctx, settings.POOL_CONTEXT_ZIP_KEY, None)
-    ):
-        ctx_zip = rgetkey(latest_ctx, settings.POOL_CONTEXT_ZIP_KEY, None)
+    ctx_zip = _get_latest_context_zip(latest_ctx)
+    if ctx_zip:
         try:
             ctx_zip_dist = zip_to_area_code_distance(ctx_zip, user_area_code)
             if ctx_zip_dist is not None:

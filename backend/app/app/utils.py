@@ -125,7 +125,7 @@ def to_base(s, b):
 def rgetkey(d, path, *default):
     try:
         return reduce(lambda x, y: x[y], path.split("."), d)
-    except KeyError:
+    except (KeyError, TypeError):
         if default:
             return default[0]
         raise
